@@ -91,6 +91,15 @@ pub struct PDC {
     pub can_write: bool,          // CHANGE C4: stands for self.can_write() (share_policy lookup)
     pub exchanged: bool,          // CHANGE C5: stands for state.last_sent.is_some() || state.last_received.is_some()
 }
+
+// a follow-up (message heads differ from the document heads) only comes from the fallback reset, which clears needs_reset
+proof fn lemma_gen_followup(d: Deps, n: int, before: Peer, after: Peer, r: Option<Msg>, oh: ISet<int>)
+    requires exists|bloom: ISet<int>, fake: bool| (after, r) == gen(d, n, before, bloom, fake),
+        r is Some, r.unwrap().heads != oh, oh == heads(d, before.doc),
+    ensures before.needs_reset, !after.needs_reset,
+{
+    let (bloom, fake) = choose|bloom: ISet<int>, fake: bool| (after, r) == gen(d, n, before, bloom, fake);
+}
 impl PDC {
     // original: peer_doc_connection.rs:53 reset_sync_state
     pub fn reset_sync_state(&mut self)
@@ -130,7 +139,6 @@ impl PDC {
     // original: peer_doc_connection.rs:102 generate_sync_messages
     // CHANGE C8: PeerDocState mirror updates, timing, `dirty`, `now` removed; messages is Vec<EMsg>
     // CHANGE C9: `msg.heads != heads` is heads_ne on Vec<u64>
-    #[verifier::exec_allows_no_decreases_clause] // GAP: termination of the loop is not proved
     pub fn generate_sync_messages(&mut self, doc: &ADoc) -> (messages: Vec<EMsg>)
         requires !old(self).sync_state.read_only,
         ensures !final(self).sync_state.read_only,
@@ -146,6 +154,8 @@ impl PDC {
                 !self.sync_state.read_only,
                 bok(the_d(), the_n(), p0, steps),
                 brun(the_d(), the_n(), p0, steps) == (aps(self.sync_state, *doc), Seq::new(messages@.len(), |i: int| messages@[i].view())),
+                vset(heads@) == crate::heads(the_d(), doc.dset()),
+            decreases (if self.sync_state.e.needs_reset { 1nat } else { 0nat }),
         {
             let ghost before = aps(self.sync_state, *doc);
             let r = am_generate(doc, &mut self.sync_state);
@@ -167,6 +177,7 @@ impl PDC {
                     messages.push(msg);
                     proof { assert(Seq::new(messages@.len(), |i: int| messages@[i].view()) =~= msgs_before.push(mv)); }
                     if follow_up {
+                        proof { lemma_gen_followup(the_d(), the_n(), before, aps(self.sync_state, *doc), Some(mv), vset(heads@)); assert(aps(self.sync_state, *doc).needs_reset == self.sync_state.e.needs_reset); }
                         let mh2 = vec_copy(&mh);
                         self.sync_state.e.last_sent_heads = mh2;
                         proof {

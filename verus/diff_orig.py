@@ -26,7 +26,16 @@ def norm(b, v):
     if v: b = strip_proofs(b)
     lines = [re.sub(r'\s+', ' ', l).strip() for l in b.splitlines()]
     return [l for l in lines if l and not l.startswith('//')]
-for fn in ['reset_sync_state', 'prepare_request', 'receive_sync_message', 'generate_sync_messages']:
+for fn in ['reset_sync_state', 'prepare_request', 'receive_sync_message', 'generate_sync_messages', 'on_sync_timeout']:
     a = norm(body(orig, fn), False); b = norm(body(ver, fn), True)
     print('=== ' + fn + (' (identical modulo comments/proofs)' if a == b else ''))
+    for l in difflib.unified_diff(a, b, 'original', 'verus', lineterm='', n=0): print(l)
+
+# automerge State::on_timeout (fork patch) vs the copy ES::on_timeout (the copy writes self.e.<field>)
+am = os.path.join(here, '../../automerge--automerge/rust/automerge/src/sync/state.rs')
+if os.path.exists(am):
+    a = norm(body(open(am).read(), 'on_timeout'), False)
+    vsrc = ver[ver.index('impl ES {', ver.index('Part 15')):]
+    b = [l.replace('self.e.', 'self.') for l in norm(body(vsrc, 'on_timeout'), True)]
+    print('=== automerge State::on_timeout' + (' (identical modulo comments/proofs and .e)' if a == b else ''))
     for l in difflib.unified_diff(a, b, 'original', 'verus', lineterm='', n=0): print(l)

@@ -26,6 +26,7 @@ pub enum SStep {
     DropRecv { who: int, touch: bool, clear: bool }, // oldest message discarded; touch: automerge returned Err, which sets in_flight=false (and maybe clears sent_hashes)
     Fresh { who: int, nr: bool },          // one side re-creates its State
     Reconnect,                             // both Sync states re-created, both directions emptied
+    Timeout { who: int },                  // State::on_timeout (opt-in with_sync_timeout)
 }
 pub open spec fn sguard(d: Deps, n: int, fw: FW, st: SStep) -> bool {
     match st {
@@ -37,6 +38,7 @@ pub open spec fn sguard(d: Deps, n: int, fw: FW, st: SStep) -> bool {
         SStep::DropRecv { who, touch, clear } => (who == 0 || who == 1) && fw.q.len() == 2 && fw.q[1 - who].len() > 0,
         SStep::Fresh { who, nr } => who == 0 || who == 1,
         SStep::Reconnect => true,
+        SStep::Timeout { who } => who == 0 || who == 1,
     }
 }
 pub open spec fn sapply(d: Deps, n: int, fw: FW, st: SStep) -> FW {
@@ -57,6 +59,7 @@ pub open spec fn sapply(d: Deps, n: int, fw: FW, st: SStep) -> FW {
                 fw.peers.update(who, Peer { in_flight: false, sent_hashes: if clear { ISet::empty() } else { p.sent_hashes }, ..p }) } else { fw.peers }, q: fw.q.update(1 - who, fw.q[1 - who].subrange(1, fw.q[1 - who].len() as int)) },
         SStep::Fresh { who, nr } => FW { peers: fw.peers.update(who, fresh(fw.peers[who], nr)), q: fw.q },
         SStep::Reconnect => FW { peers: seq![fresh(fw.peers[0], false), fresh(fw.peers[1], false)], q: seq![Seq::<Msg>::empty(), Seq::<Msg>::empty()] },
+        SStep::Timeout { who } => FW { peers: fw.peers.update(who, tmo(fw.peers[who])), q: fw.q },
     }
 }
 pub open spec fn snext(d: Deps, n: int, fw: FW, st: SStep, fw2: FW) -> bool { sguard(d, n, fw, st) && fw2 == sapply(d, n, fw, st) }
@@ -208,6 +211,15 @@ pub proof fn lemma_sstep(d: Deps, n: int, fw: FW, st: SStep, fw2: FW)
         SStep::Reconnect => {
             assert(abs_w(fw2).net.len() == 2);
             lemma_core(d, n, w, abs_w(fw2));
+        }
+        SStep::Timeout { who } => {
+            let ms = Step::Timeout { who };
+            let w2 = apply(d, n, w, ms);
+            assert(abs_w(fw2).peers =~= w2.peers);
+            assert(abs_w(fw2).net =~= w2.net);
+            assert(abs_w(fw2) == w2);
+            lemma_lift(d, n, fw, ms, fw2);
+            lemma_rel_step(d, n, w, ms, w2);
         }
     }
 }
