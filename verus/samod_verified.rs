@@ -2788,6 +2788,40 @@ pub proof fn lemma_quiescent_equal(d: Deps, n: int, fw: FW)
         assert(fw.peers[0].doc == fw.peers[1].doc);
     }
 }
+
+// runs of eager FIFO steps from connection start
+pub open spec fn ereach(d: Deps, n: int, fw: FW, k: nat) -> bool decreases k {
+    if k == 0 {
+        exists|fw0: FW, ba: ISet<int>, bb: ISet<int>| s_init(fw0, d, n) && ginit_ok(d, n, fw0, ba, bb) && fw == ginit(d, n, fw0, ba, bb)
+    } else {
+        exists|fw1: FW, who: int, s2: ISet<int>, bloom: ISet<int>|
+            ereach(d, n, fw1, (k - 1) as nat) && msok(d, n, fw1, who, s2, bloom) && fw == ms(d, n, fw1, who, s2, bloom)
+    }
+}
+pub proof fn lemma_ereach_einv(d: Deps, n: int, fw: FW, k: nat)
+    requires wf(d, n), ereach(d, n, fw, k), ensures einv(d, n, fw), decreases k,
+{
+    if k == 0 {
+        let (fw0, ba, bb) = choose|fw0: FW, ba: ISet<int>, bb: ISet<int>| s_init(fw0, d, n) && ginit_ok(d, n, fw0, ba, bb) && fw == ginit(d, n, fw0, ba, bb);
+        lemma_einit(d, n, fw0, ba, bb);
+    } else {
+        reveal_with_fuel(ereach, 2);
+        let (fw1, who, s2, bloom) = choose|fw1: FW, who: int, s2: ISet<int>, bloom: ISet<int>|
+            ereach(d, n, fw1, (k - 1) as nat) && msok(d, n, fw1, who, s2, bloom) && fw == ms(d, n, fw1, who, s2, bloom);
+        lemma_ereach_einv(d, n, fw1, (k - 1) as nat);
+        lemma_estep(d, n, fw1, who, s2, bloom);
+    }
+}
+// THEOREM (no silent stall, samod as written, no drops): in any eager FIFO run from connection start, if no message is in
+// flight in either direction, the two documents are equal. Equivalently, a stall with different documents can only be an
+// endless exchange of messages (a livelock), never silence.
+pub proof fn theorem_eager_no_silent_stall(d: Deps, n: int, fw: FW, k: nat)
+    requires wf(d, n), ereach(d, n, fw, k), fw.q[0].len() == 0, fw.q[1].len() == 0,
+    ensures fw.peers[0].doc == fw.peers[1].doc,
+{
+    lemma_ereach_einv(d, n, fw, k);
+    lemma_quiescent_equal(d, n, fw);
+}
 }
 // =====================================================================================
 // Part 17 (oakam1_gaps/net): a Verus-checked counterexample for samod as written WITH a silent drop.
