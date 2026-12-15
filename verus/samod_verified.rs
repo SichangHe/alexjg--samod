@@ -2608,3 +2608,789 @@ pub proof fn theorem_samod_timeout_stays_equal(d: Deps, n: int, fws: spec_fn(nat
     }
 }
 }
+// =====================================================================================
+// Part 16 (oakam1_gaps/net): samod AS WRITTEN (no timeout) over the transport it assumes.
+// Transport: reliable, in-order FIFO per direction, no loss, no duplication. Eager generation: after every received
+// message the receiver generates (macro step MS = Recv then Gen), and both sides generate once at connection start.
+// No Edit, no Fresh, no DropRecv, no Patch (Patch only follows the needs_reset fallback, which never arises without Fresh).
+// =====================================================================================
+verus! {
+pub open spec fn quiet(d: Deps, n: int, p: Peer) -> bool {
+    p.last_sent_heads == heads(d, p.doc) && p.have_responded
+    && ((p.their_heads == Some(heads(d, p.doc)) && send_set(d, n, p) == ISet::<int>::empty()) || p.in_flight)
+}
+// J: an in-flight peer's latest message is last in its queue, or already received by the other side
+pub open spec fn jinv(d: Deps, fw: FW, y: int) -> bool {
+    fw.peers[y].in_flight ==> (
+        (fw.q[y].len() > 0 ==> fw.q[y].last().heads == heads(d, fw.peers[y].doc))
+        && (fw.q[y].len() == 0 ==> fw.peers[1 - y].their_heads == Some(heads(d, fw.peers[y].doc))))
+}
+pub open spec fn einv(d: Deps, n: int, fw: FW) -> bool {
+    fw.peers.len() == 2 && fw.q.len() == 2 && sinv(d, n, abs_w(fw))
+    && (forall|i: int| 0 <= i < 2 ==> !(#[trigger] fw.peers[i]).needs_reset && quiet(d, n, fw.peers[i]) && jinv(d, fw, i))
+    && (fw.peers[0].in_flight && fw.peers[1].in_flight ==> fw.q[0].len() > 0 || fw.q[1].len() > 0)
+}
+// macro step: who receives the head of the other queue (any drain s2) and generates (any admissible bloom)
+pub open spec fn ms1(d: Deps, n: int, fw: FW, who: int, s2: ISet<int>) -> FW { sapply(d, n, fw, SStep::Recv { who, s2 }) }
+pub open spec fn ms(d: Deps, n: int, fw: FW, who: int, s2: ISet<int>, bloom: ISet<int>) -> FW {
+    sapply(d, n, ms1(d, n, fw, who, s2), SStep::Gen { who, bloom, fake: false })
+}
+pub open spec fn msok(d: Deps, n: int, fw: FW, who: int, s2: ISet<int>, bloom: ISet<int>) -> bool {
+    sguard(d, n, fw, SStep::Recv { who, s2 }) && sguard(d, n, ms1(d, n, fw, who, s2), SStep::Gen { who, bloom, fake: false })
+}
+pub open spec fn gi1(d: Deps, n: int, fw: FW, ba: ISet<int>) -> FW { sapply(d, n, fw, SStep::Gen { who: 0, bloom: ba, fake: false }) }
+pub open spec fn ginit(d: Deps, n: int, fw: FW, ba: ISet<int>, bb: ISet<int>) -> FW {
+    sapply(d, n, gi1(d, n, fw, ba), SStep::Gen { who: 1, bloom: bb, fake: false })
+}
+pub open spec fn ginit_ok(d: Deps, n: int, fw: FW, ba: ISet<int>, bb: ISet<int>) -> bool {
+    sguard(d, n, fw, SStep::Gen { who: 0, bloom: ba, fake: false }) && sguard(d, n, gi1(d, n, fw, ba), SStep::Gen { who: 1, bloom: bb, fake: false })
+}
+
+// generate on a peer that is not in reset: quiet afterwards; message heads are the document heads
+proof fn lemma_gen_quiet(d: Deps, n: int, p: Peer, bloom: ISet<int>)
+    requires !must_reset(p), !p.needs_reset,
+    ensures quiet(d, n, gen(d, n, p, bloom, false).0), gen(d, n, p, bloom, false).0.doc == p.doc,
+        !gen(d, n, p, bloom, false).0.needs_reset,
+        gen(d, n, p, bloom, false).0.their_heads == p.their_heads,
+        (gen(d, n, p, bloom, false).1 is None) ==> gen(d, n, p, bloom, false).0 == p,
+        (gen(d, n, p, bloom, false).1 is Some) ==> (gen(d, n, p, bloom, false).0.in_flight
+            && gen(d, n, p, bloom, false).1.unwrap().heads == heads(d, p.doc)),
+{
+    let r = gen(d, n, p, bloom, false);
+    let oh = heads(d, p.doc);
+    if r.1 is None {
+        assert(r.0 == p);
+        assert(p.last_sent_heads == oh && p.have_responded);
+    } else {
+        assert(r.0.last_sent_heads == oh && r.0.have_responded && r.0.in_flight);
+    }
+}
+
+pub proof fn lemma_einit(d: Deps, n: int, fw: FW, ba: ISet<int>, bb: ISet<int>)
+    requires wf(d, n), s_init(fw, d, n), ginit_ok(d, n, fw, ba, bb),
+    ensures einv(d, n, ginit(d, n, fw, ba, bb)),
+{
+    lemma_sinit(d, n, fw);
+    let f1 = gi1(d, n, fw, ba); let f2 = ginit(d, n, fw, ba, bb);
+    lemma_sstep(d, n, fw, SStep::Gen { who: 0, bloom: ba, fake: false }, f1);
+    lemma_sstep(d, n, f1, SStep::Gen { who: 1, bloom: bb, fake: false }, f2);
+    assert(fw.peers.len() == 2 && fw.q.len() == 2);
+    assert(f1.peers.len() == 2 && f1.q.len() == 2 && f2.peers.len() == 2 && f2.q.len() == 2);
+    let p0 = fw.peers[0]; let p1 = fw.peers[1];
+    assert(!must_reset(p0) && !must_reset(p1));
+    assert(p0.needs_reset == false && p1.needs_reset == false);
+    lemma_gen_quiet(d, n, p0, ba);
+    lemma_gen_quiet(d, n, p1, bb);
+    let r0 = gen(d, n, p0, ba, false);
+    let r1 = gen(d, n, p1, bb, false);
+    // fresh peers are not silent: have_responded is false, so a message is produced
+    assert(r0.1 is Some && r1.1 is Some);
+    assert(f1.peers[1] == p1);
+    assert(f2.peers[0] == r0.0 && f2.peers[1] == r1.0);
+    assert(f2.q[0] == fw.q[0].push(r0.1.unwrap()) && f2.q[1] == fw.q[1].push(r1.1.unwrap()));
+    assert(f2.q[0].last() == r0.1.unwrap() && f2.q[1].last() == r1.1.unwrap());
+    assert forall|i: int| 0 <= i < 2 implies !(#[trigger] f2.peers[i]).needs_reset && quiet(d, n, f2.peers[i]) && jinv(d, f2, i) by {}
+}
+
+// one macro step preserves the invariant
+pub proof fn lemma_estep(d: Deps, n: int, fw: FW, who: int, s2: ISet<int>, bloom: ISet<int>)
+    requires wf(d, n), einv(d, n, fw), msok(d, n, fw, who, s2, bloom),
+    ensures einv(d, n, ms(d, n, fw, who, s2, bloom)), rel(abs_w(fw), abs_w(ms(d, n, fw, who, s2, bloom))),
+{
+    let y = 1 - who;
+    let f1 = ms1(d, n, fw, who, s2); let f2 = ms(d, n, fw, who, s2, bloom);
+    lemma_sstep(d, n, fw, SStep::Recv { who, s2 }, f1);
+    lemma_sstep(d, n, f1, SStep::Gen { who, bloom, fake: false }, f2);
+    lemma_rel_trans(abs_w(fw), abs_w(f1), abs_w(f2));
+    assert(fw.q[y].len() > 0);
+    let m = fw.q[y][0];
+    let tl = fw.q[y].subrange(1, fw.q[y].len() as int);
+    let p = fw.peers[who];
+    let p1 = recv(d, n, p, m, s2);
+    assert(f1.peers == fw.peers.update(who, p1));
+    assert(f1.q == fw.q.update(y, tl));
+    assert(f1.peers.len() == 2 && f1.q.len() == 2);
+    assert(!p1.needs_reset && !p1.in_flight);
+    lemma_no_reset(d, n, abs_w(f1), who);
+    assert(abs_w(f1).peers[who] == p1);
+    lemma_gen_quiet(d, n, p1, bloom);
+    let r = gen(d, n, p1, bloom, false);
+    assert(f2.peers == f1.peers.update(who, r.0));
+    assert(f2.peers.len() == 2 && f2.q.len() == 2);
+    assert(f2.peers[y] == fw.peers[y]);
+    // m is a message of y: its heads are y's document heads when it was the last one
+    assert forall|i: int| 0 <= i < 2 implies !(#[trigger] f2.peers[i]).needs_reset && quiet(d, n, f2.peers[i]) && jinv(d, f2, i) by {
+        if i == who {
+            match r.1 {
+                Some(m2) => {
+                    assert(f2.q[who] == f1.q[who].push(m2));
+                    assert(f2.q[who].last() == m2);
+                    assert(m2.heads == heads(d, p1.doc));
+                    assert(p1.doc == r.0.doc);
+                }
+                None => { assert(!r.0.in_flight); }
+            }
+        } else {
+            assert(f2.peers[i] == fw.peers[i]);
+            assert(f2.q[y] == tl) by { assert(f2.q[y] == f1.q[y]); }
+            if fw.peers[y].in_flight {
+                assert(jinv(d, fw, y));
+                if tl.len() > 0 {
+                    assert(fw.q[y].len() > 0);
+                    assert(fw.q[y].last().heads == heads(d, fw.peers[y].doc));
+                    assert(tl.last() == fw.q[y].last());
+                } else {
+                    assert(fw.q[y].len() == 1);
+                    assert(fw.q[y].last() == m);
+                    assert(m.heads == heads(d, fw.peers[y].doc));
+                    assert(r.0.their_heads == p1.their_heads);
+                    assert(p1.their_heads == Some(m.heads));
+                }
+            }
+        }
+    }
+    if f2.peers[0].in_flight && f2.peers[1].in_flight {
+        if f2.peers[who].in_flight {
+            assert(r.1 is Some);
+            assert(f2.q[who].len() > 0);
+        }
+    }
+}
+
+// SAFETY-NET (no silent stall): in any eager FIFO run from connection start, if both queues are empty, the documents are equal.
+pub proof fn lemma_quiescent_equal(d: Deps, n: int, fw: FW)
+    requires wf(d, n), einv(d, n, fw), fw.q[0].len() == 0, fw.q[1].len() == 0,
+    ensures fw.peers[0].doc == fw.peers[1].doc,
+{
+    let w = abs_w(fw);
+    assert(peer_inv(d, n, w, 0) && peer_inv(d, n, w, 1));
+    let p0 = fw.peers[0]; let p1 = fw.peers[1];
+    assert(quiet(d, n, p0) && quiet(d, n, p1) && jinv(d, fw, 0) && jinv(d, fw, 1));
+    assert(!(p0.in_flight && p1.in_flight));
+    // helper: X not in flight => X.their_heads = X.oh => X.doc subset of Y.doc;  Y in flight, queue empty => X.their_heads = Y.oh
+    if !p0.in_flight && !p1.in_flight {
+        let t0 = choose|t: ISet<int>| closed(d, t) && bounded(t, n) && t.subset_of(p1.doc) && heads(d, t) == heads(d, p0.doc);
+        let t1 = choose|t: ISet<int>| closed(d, t) && bounded(t, n) && t.subset_of(p0.doc) && heads(d, t) == heads(d, p1.doc);
+        lemma_heads_determine(d, n, p0.doc, t0);
+        lemma_heads_determine(d, n, p1.doc, t1);
+        assert(p0.doc =~= p1.doc);
+    } else {
+        // exactly one in flight: x in flight, y not
+        let x = if p0.in_flight { 0int } else { 1int };
+        let y = 1 - x;
+        let px = fw.peers[x]; let py = fw.peers[y];
+        assert(px.in_flight && !py.in_flight);
+        assert(py.their_heads == Some(heads(d, px.doc)));
+        assert(py.their_heads == Some(heads(d, py.doc)));
+        assert(peer_inv(d, n, w, x) && peer_inv(d, n, w, y));
+        assert(closed(d, px.doc) && bounded(px.doc, n) && closed(d, py.doc) && bounded(py.doc, n));
+        lemma_heads_determine(d, n, px.doc, py.doc);
+        assert(fw.peers[0].doc == fw.peers[1].doc);
+    }
+}
+}
+// =====================================================================================
+// Part 17 (oakam1_gaps/net): a Verus-checked counterexample for samod as written WITH a silent drop.
+// n = 2 changes without dependencies (change 0 at A, change 1 at B). Worlds and per-step lemmas are generated by
+// gencx.py and every step is checked by Verus against sguard/sapply. After ONE silently dropped change-carrying message
+// (DropRecv with touch=false: the decode-error site ready.rs:27-40, or a policy-denial drop that is not repaired by a
+// re-grant) the peers ping-pong forever with different documents; each nonempty queue is consumed at once (fair).
+// =====================================================================================
+verus! {
+pub open spec fn sx(a: bool, b: bool) -> ISet<int> { ISet::new(|x: int| (x == 0 && a) || (x == 1 && b)) }
+// generated by scratch/gencx.py
+pub open spec fn cx_d() -> Deps { |c: int| ISet::<int>::empty() }
+// ---- evaluation of the model on dependency-free changes ----
+proof fn cx_reach(h: ISet<int>, k: nat) ensures reach(cx_d(), h, k) =~= h, decreases k,
+{
+    if k > 0 {
+        cx_reach(h, (k - 1) as nat);
+        assert forall|x: int| reach(cx_d(), h, k).contains(x) == h.contains(x) by {
+            assert(!(exists|y: int| reach(cx_d(), h, (k - 1) as nat).contains(y) && #[trigger] cx_d()(y).contains(x)));
+        }
+    }
+}
+proof fn cx_walk(s: ISet<int>, q: ISet<int>, st: ISet<int>, k: nat) ensures walk(cx_d(), s, q, st, k) =~= st.difference(s), decreases k,
+{
+    if k > 0 { cx_walk(s, q, st, (k - 1) as nat); }
+}
+pub broadcast proof fn bc_closure(n: int, h: ISet<int>)
+    requires n >= 0, ensures #[trigger] closure(cx_d(), n, h) == h,
+{ cx_reach(h, n as nat); assert(closure(cx_d(), n, h) =~= h); }
+pub broadcast proof fn bc_heads(s: ISet<int>)
+    ensures #[trigger] heads(cx_d(), s) == s,
+{
+    assert forall|c: int| heads(cx_d(), s).contains(c) == s.contains(c) by {
+        if s.contains(c) { assert(!(exists|c2: int| s.contains(c2) && #[trigger] cx_d()(c2).contains(c))); }
+    }
+    assert(heads(cx_d(), s) =~= s);
+}
+pub broadcast proof fn bc_missing(n: int, s: ISet<int>, q: ISet<int>, st: ISet<int>)
+    requires n >= 0, ensures #[trigger] missing(cx_d(), n, s, q, st) == st.difference(s).difference(q),
+{ cx_walk(s, q, st, n as nat); assert(walk(cx_d(), s, q, st, n as nat) =~= st.difference(s)); }
+pub broadcast proof fn sx_contains(a: bool, b: bool, x: int)
+    ensures #[trigger] sx(a, b).contains(x) == ((x == 0 && a) || (x == 1 && b)), {}
+pub broadcast proof fn sx_eq(a: bool, b: bool, c: bool, d: bool)
+    ensures #![trigger sx(a, b), sx(c, d)] (sx(a, b) == sx(c, d)) == (a == c && b == d),
+{
+    if sx(a, b) == sx(c, d) { assert(sx(a, b).contains(0) == sx(c, d).contains(0)); assert(sx(a, b).contains(1) == sx(c, d).contains(1)); }
+    if a == c && b == d { assert(sx(a, b) =~= sx(c, d)); }
+}
+pub broadcast proof fn sx_union(a: bool, b: bool, c: bool, d: bool)
+    ensures #[trigger] sx(a, b).union(sx(c, d)) == sx(a || c, b || d), { assert(sx(a, b).union(sx(c, d)) =~= sx(a || c, b || d)); }
+pub broadcast proof fn sx_inter(a: bool, b: bool, c: bool, d: bool)
+    ensures #[trigger] sx(a, b).intersect(sx(c, d)) == sx(a && c, b && d), { assert(sx(a, b).intersect(sx(c, d)) =~= sx(a && c, b && d)); }
+pub broadcast proof fn sx_diff(a: bool, b: bool, c: bool, d: bool)
+    ensures #[trigger] sx(a, b).difference(sx(c, d)) == sx(a && !c, b && !d), { assert(sx(a, b).difference(sx(c, d)) =~= sx(a && !c, b && !d)); }
+pub broadcast proof fn sx_sub(a: bool, b: bool, c: bool, d: bool)
+    ensures #[trigger] sx(a, b).subset_of(sx(c, d)) == ((a ==> c) && (b ==> d)),
+{
+    if (a ==> c) && (b ==> d) { assert forall|x: int| sx(a, b).contains(x) implies sx(c, d).contains(x) by {} }
+    if sx(a, b).subset_of(sx(c, d)) { if a { assert(sx(a, b).contains(0)); } if b { assert(sx(a, b).contains(1)); } }
+}
+pub broadcast proof fn sx_bounded(a: bool, b: bool) ensures #[trigger] bounded(sx(a, b), 2), {}
+pub broadcast proof fn cx_closed_b(s: ISet<int>) ensures #[trigger] closed(cx_d(), s), {}
+proof fn cx_drain(s: ISet<int>, pool: ISet<int>, s2: ISet<int>)
+    requires s2 == s.union(pool), ensures drain_ok(cx_d(), s, pool, s2),
+{
+    assert(closed(cx_d(), s2));
+    assert forall|c: int| pool.contains(c) && !s2.contains(c) implies !(cx_d()(c).subset_of(s2)) by { assert(s2.contains(c)); }
+}
+pub broadcast proof fn sx_empty()
+    ensures #[trigger] sx(false, false) == ISet::<int>::empty(), { assert(sx(false, false) =~= ISet::<int>::empty()); }
+pub broadcast proof fn cx_hts1(n: int, s: ISet<int>, h: Have, need: ISet<int>)
+    requires n >= 0,
+    ensures #[trigger] hashes_to_send(cx_d(), n, s, seq![h], need)
+        == need.intersect(s).union(s.difference(h.last_sync).difference(h.bloom)),
+{
+    let hv = seq![h];
+    assert(hv.len() == 1 && hv[0] == h);
+    assert(all_last_sync(hv) =~= h.last_sync) by {
+        assert forall|x: int| all_last_sync(hv).contains(x) == h.last_sync.contains(x) by {
+            if h.last_sync.contains(x) { assert(hv[0].last_sync.contains(x)); }
+        }
+    }
+    cx_reach(h.last_sync, n as nat);
+    assert(closure(cx_d(), n, all_last_sync(hv)) =~= h.last_sync);
+    let hs = s.difference(closure(cx_d(), n, all_last_sync(hv)));
+    let miss = ISet::new(|h2: int| hs.contains(h2) && forall|i: int| 0 <= i < hv.len() ==> !(#[trigger] hv[i].bloom.contains(h2)));
+    let sent = ISet::new(|h2: int| hs.contains(h2) && exists|m: int| miss.contains(m) && closure(cx_d(), n, ISet::<int>::empty().insert(h2)).contains(m));
+    assert forall|x: int| hashes_to_send(cx_d(), n, s, hv, need).contains(x)
+        == need.intersect(s).union(s.difference(h.last_sync).difference(h.bloom)).contains(x) by {
+        cx_reach(ISet::<int>::empty().insert(x), n as nat);
+        assert(closure(cx_d(), n, ISet::<int>::empty().insert(x)) =~= ISet::<int>::empty().insert(x));
+        assert(sent.contains(x) == (hs.contains(x) && !h.bloom.contains(x))) by {
+            if sent.contains(x) {
+                let m = choose|m: int| miss.contains(m) && closure(cx_d(), n, ISet::<int>::empty().insert(x)).contains(m);
+                assert(m == x);
+                assert(miss.contains(x));
+                assert(hv[0].bloom == h.bloom);
+            }
+            if hs.contains(x) && !h.bloom.contains(x) {
+                assert(forall|i: int| 0 <= i < hv.len() ==> !(#[trigger] hv[i].bloom.contains(x))) by {
+                    assert forall|i: int| 0 <= i < hv.len() implies !(#[trigger] hv[i].bloom.contains(x)) by { assert(i == 0); }
+                }
+                assert(miss.contains(x));
+                assert(closure(cx_d(), n, ISet::<int>::empty().insert(x)).contains(x));
+            }
+        }
+    }
+}
+pub open spec fn cw0() -> FW { FW { peers: seq![Peer { doc: sx(true, false), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, false), their_heads: None, their_have: Some(Seq::<Have>::empty()), their_need: None, sent_hashes: sx(false, false), in_flight: false, have_responded: false, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, false), their_heads: None, their_have: Some(Seq::<Have>::empty()), their_need: None, sent_hashes: sx(false, false), in_flight: false, have_responded: false, needs_reset: false }], q: seq![Seq::<Msg>::empty(), Seq::<Msg>::empty()] } }
+pub open spec fn cw1() -> FW { FW { peers: seq![Peer { doc: sx(true, false), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(true, false), their_heads: None, their_have: Some(Seq::<Have>::empty()), their_need: None, sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, false), their_heads: None, their_have: Some(Seq::<Have>::empty()), their_need: None, sent_hashes: sx(false, false), in_flight: false, have_responded: false, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, false), need: sx(false, false), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(false, false) }], Seq::<Msg>::empty()] } }
+pub open spec fn cw2() -> FW { FW { peers: seq![Peer { doc: sx(true, false), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(true, false), their_heads: None, their_have: Some(Seq::<Have>::empty()), their_need: None, sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, true), their_heads: None, their_have: Some(Seq::<Have>::empty()), their_need: None, sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, false), need: sx(false, false), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(false, false) }], seq![Msg { heads: sx(false, true), need: sx(false, false), have: seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }], changes: sx(false, false) }]] } }
+pub open spec fn cw3() -> FW { FW { peers: seq![Peer { doc: sx(true, false), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(true, false), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, false), in_flight: false, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, true), their_heads: None, their_have: Some(Seq::<Have>::empty()), their_need: None, sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, false), need: sx(false, false), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(false, false) }], Seq::<Msg>::empty()] } }
+pub open spec fn cw4() -> FW { FW { peers: seq![Peer { doc: sx(true, false), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(true, false), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }]), their_need: Some(sx(false, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, true), their_heads: None, their_have: Some(Seq::<Have>::empty()), their_need: None, sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, false), need: sx(false, false), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(false, false) }, Msg { heads: sx(true, false), need: sx(false, true), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(true, false) }], Seq::<Msg>::empty()] } }
+pub open spec fn cw5() -> FW { FW { peers: seq![Peer { doc: sx(true, false), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(true, false), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }]), their_need: Some(sx(false, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, true), their_heads: Some(sx(true, false)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, false), in_flight: false, have_responded: true, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, false), need: sx(false, true), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(true, false) }], Seq::<Msg>::empty()] } }
+pub open spec fn cw6() -> FW { FW { peers: seq![Peer { doc: sx(true, false), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(true, false), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }]), their_need: Some(sx(false, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, true), their_heads: Some(sx(true, false)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, true), in_flight: true, have_responded: true, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, false), need: sx(false, true), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(true, false) }], seq![Msg { heads: sx(false, true), need: sx(true, false), have: seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }], changes: sx(false, true) }]] } }
+pub open spec fn cw7() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, false), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: false, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, true), their_heads: Some(sx(true, false)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, true), in_flight: true, have_responded: true, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, false), need: sx(false, true), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(true, false) }], Seq::<Msg>::empty()] } }
+pub open spec fn cw8() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, true), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, true), their_heads: Some(sx(true, false)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, true), in_flight: true, have_responded: true, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, false), need: sx(false, true), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(true, false) }, Msg { heads: sx(true, true), need: sx(false, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }], changes: sx(false, false) }], Seq::<Msg>::empty()] } }
+pub open spec fn cw9() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, true), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, false), last_sent_heads: sx(false, true), their_heads: Some(sx(true, false)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, true), in_flight: true, have_responded: true, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, true), need: sx(false, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }], changes: sx(false, false) }], Seq::<Msg>::empty()] } }
+pub open spec fn cw10() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, true), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(false, true), their_heads: Some(sx(true, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, false), in_flight: false, have_responded: true, needs_reset: false }], q: seq![Seq::<Msg>::empty(), Seq::<Msg>::empty()] } }
+pub open spec fn cw11() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, true), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(false, true), their_heads: Some(sx(true, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }], q: seq![Seq::<Msg>::empty(), seq![Msg { heads: sx(false, true), need: sx(true, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(false, false) }], changes: sx(false, false) }]] } }
+pub open spec fn cw12() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, true), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(false, false) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: false, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(false, true), their_heads: Some(sx(true, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }], q: seq![Seq::<Msg>::empty(), Seq::<Msg>::empty()] } }
+pub open spec fn cw13() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, true), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(false, false) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(false, true), their_heads: Some(sx(true, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, true), need: sx(false, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }], changes: sx(false, false) }], Seq::<Msg>::empty()] } }
+pub open spec fn cw14() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, true), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(false, false) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(false, true), their_heads: Some(sx(true, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, false), in_flight: false, have_responded: true, needs_reset: false }], q: seq![Seq::<Msg>::empty(), Seq::<Msg>::empty()] } }
+pub open spec fn cw15() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, true), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(false, false) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(false, true), their_heads: Some(sx(true, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }], q: seq![Seq::<Msg>::empty(), seq![Msg { heads: sx(false, true), need: sx(true, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(false, false) }], changes: sx(false, false) }]] } }
+pub open spec fn cw16() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, true), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(false, false) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: false, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(false, true), their_heads: Some(sx(true, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }], q: seq![Seq::<Msg>::empty(), Seq::<Msg>::empty()] } }
+pub open spec fn cw17() -> FW { FW { peers: seq![Peer { doc: sx(true, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(true, true), their_heads: Some(sx(false, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(false, false) }]), their_need: Some(sx(true, false)), sent_hashes: sx(true, false), in_flight: true, have_responded: true, needs_reset: false }, Peer { doc: sx(false, true), queue: sx(false, false), shared_heads: sx(false, true), last_sent_heads: sx(false, true), their_heads: Some(sx(true, true)), their_have: Some(seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }]), their_need: Some(sx(false, false)), sent_hashes: sx(false, false), in_flight: true, have_responded: true, needs_reset: false }], q: seq![seq![Msg { heads: sx(true, true), need: sx(false, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }], changes: sx(false, false) }], Seq::<Msg>::empty()] } }
+pub open spec fn cst(i: int) -> SStep {
+    if i == 0 { SStep::Gen { who: 0, bloom: sx(true, false), fake: false } } else
+    if i == 1 { SStep::Gen { who: 1, bloom: sx(false, true), fake: false } } else
+    if i == 2 { SStep::Recv { who: 0, s2: sx(true, false) } } else
+    if i == 3 { SStep::Gen { who: 0, bloom: sx(true, false), fake: false } } else
+    if i == 4 { SStep::Recv { who: 1, s2: sx(false, true) } } else
+    if i == 5 { SStep::Gen { who: 1, bloom: sx(false, true), fake: false } } else
+    if i == 6 { SStep::Recv { who: 0, s2: sx(true, true) } } else
+    if i == 7 { SStep::Gen { who: 0, bloom: sx(true, false), fake: false } } else
+    if i == 8 { SStep::DropRecv { who: 1, touch: false, clear: false } } else
+    if i == 9 { SStep::Recv { who: 1, s2: sx(false, true) } } else
+    if i == 10 { SStep::Gen { who: 1, bloom: sx(false, false), fake: false } } else
+    if i == 11 { SStep::Recv { who: 0, s2: sx(true, true) } } else
+    if i == 12 { SStep::Gen { who: 0, bloom: sx(true, false), fake: false } } else
+    if i == 13 { SStep::Recv { who: 1, s2: sx(false, true) } } else
+    if i == 14 { SStep::Gen { who: 1, bloom: sx(false, false), fake: false } } else
+    if i == 15 { SStep::Recv { who: 0, s2: sx(true, true) } } else
+    if i == 16 { SStep::Gen { who: 0, bloom: sx(true, false), fake: false } } else { SStep::Reconnect }
+}
+// 17 steps
+// ---- per-step lemmas ----
+proof fn lemma_cx0() ensures snext(cx_d(), 2, cw0(), cst(0), cw1()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw0(); let f2 = cw1();
+    let p = f.peers[0];
+    assert(must_reset(p) == false);
+    assert(send_set(cx_d(), 2, p) == sx(false, false));
+    let r = gen(cx_d(), 2, p, sx(true, false), false);
+    assert(r.0 == f2.peers[0]);
+    assert(r.1 == Some(Msg { heads: sx(true, false), need: sx(false, false), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(false, false) }));
+    assert(f2.peers =~= f.peers.update(0, r.0));
+    assert(f2.q[0] =~= f.q[0].push(r.1.unwrap()));
+    assert(f2.q[1] =~= f.q[1]);
+    assert(f2.q =~= f.q.update(0, f.q[0].push(r.1.unwrap())));
+    assert(sguard(cx_d(), 2, f, cst(0)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(0)));
+}
+proof fn lemma_cx1() ensures snext(cx_d(), 2, cw1(), cst(1), cw2()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw1(); let f2 = cw2();
+    let p = f.peers[1];
+    assert(must_reset(p) == false);
+    assert(send_set(cx_d(), 2, p) == sx(false, false));
+    let r = gen(cx_d(), 2, p, sx(false, true), false);
+    assert(r.0 == f2.peers[1]);
+    assert(r.1 == Some(Msg { heads: sx(false, true), need: sx(false, false), have: seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }], changes: sx(false, false) }));
+    assert(f2.peers =~= f.peers.update(1, r.0));
+    assert(f2.q[1] =~= f.q[1].push(r.1.unwrap()));
+    assert(f2.q[0] =~= f.q[0]);
+    assert(f2.q =~= f.q.update(1, f.q[1].push(r.1.unwrap())));
+    assert(sguard(cx_d(), 2, f, cst(1)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(1)));
+}
+proof fn lemma_cx2() ensures snext(cx_d(), 2, cw2(), cst(2), cw3()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw2(); let f2 = cw3();
+    let m = f.q[1][0];
+    let p1 = recv(cx_d(), 2, f.peers[0], m, sx(true, false));
+    let p0 = f.peers[0];
+    assert(p1.doc == f2.peers[0].doc);
+    assert(p1.queue == f2.peers[0].queue);
+    assert(p1.shared_heads == f2.peers[0].shared_heads);
+    assert(p1.last_sent_heads == f2.peers[0].last_sent_heads);
+    assert(p1.their_heads == f2.peers[0].their_heads);
+    assert(p1.their_have == f2.peers[0].their_have);
+    assert(p1.their_need == f2.peers[0].their_need);
+    assert(p1.sent_hashes == f2.peers[0].sent_hashes);
+    assert(p1.in_flight == f2.peers[0].in_flight);
+    assert(p1.have_responded == f2.peers[0].have_responded);
+    assert(p1.needs_reset == f2.peers[0].needs_reset);
+    assert(p1 == f2.peers[0]);
+    assert(f2.peers =~= f.peers.update(0, p1));
+    assert(f2.q[1] =~= f.q[1].subrange(1, f.q[1].len() as int));
+    assert(f2.q[0] =~= f.q[0]);
+    assert(f2.q =~= f.q.update(1, f.q[1].subrange(1, f.q[1].len() as int)));
+    cx_drain(f.peers[0].doc, f.peers[0].queue.union(m.changes), sx(true, false));
+    assert(sguard(cx_d(), 2, f, cst(2)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(2)));
+}
+proof fn lemma_cx3() ensures snext(cx_d(), 2, cw3(), cst(3), cw4()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw3(); let f2 = cw4();
+    let p = f.peers[0];
+    assert(must_reset(p) == false);
+    assert(send_set(cx_d(), 2, p) == sx(true, false));
+    let r = gen(cx_d(), 2, p, sx(true, false), false);
+    assert(r.0 == f2.peers[0]);
+    assert(r.1 == Some(Msg { heads: sx(true, false), need: sx(false, true), have: seq![Have { last_sync: sx(false, false), bloom: sx(true, false) }], changes: sx(true, false) }));
+    assert(f2.peers =~= f.peers.update(0, r.0));
+    assert(f2.q[0] =~= f.q[0].push(r.1.unwrap()));
+    assert(f2.q[1] =~= f.q[1]);
+    assert(f2.q =~= f.q.update(0, f.q[0].push(r.1.unwrap())));
+    assert(sguard(cx_d(), 2, f, cst(3)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(3)));
+}
+proof fn lemma_cx4() ensures snext(cx_d(), 2, cw4(), cst(4), cw5()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw4(); let f2 = cw5();
+    let m = f.q[0][0];
+    let p1 = recv(cx_d(), 2, f.peers[1], m, sx(false, true));
+    let p0 = f.peers[1];
+    assert(p1.doc == f2.peers[1].doc);
+    assert(p1.queue == f2.peers[1].queue);
+    assert(p1.shared_heads == f2.peers[1].shared_heads);
+    assert(p1.last_sent_heads == f2.peers[1].last_sent_heads);
+    assert(p1.their_heads == f2.peers[1].their_heads);
+    assert(p1.their_have == f2.peers[1].their_have);
+    assert(p1.their_need == f2.peers[1].their_need);
+    assert(p1.sent_hashes == f2.peers[1].sent_hashes);
+    assert(p1.in_flight == f2.peers[1].in_flight);
+    assert(p1.have_responded == f2.peers[1].have_responded);
+    assert(p1.needs_reset == f2.peers[1].needs_reset);
+    assert(p1 == f2.peers[1]);
+    assert(f2.peers =~= f.peers.update(1, p1));
+    assert(f2.q[0] =~= f.q[0].subrange(1, f.q[0].len() as int));
+    assert(f2.q[1] =~= f.q[1]);
+    assert(f2.q =~= f.q.update(0, f.q[0].subrange(1, f.q[0].len() as int)));
+    cx_drain(f.peers[1].doc, f.peers[1].queue.union(m.changes), sx(false, true));
+    assert(sguard(cx_d(), 2, f, cst(4)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(4)));
+}
+proof fn lemma_cx5() ensures snext(cx_d(), 2, cw5(), cst(5), cw6()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw5(); let f2 = cw6();
+    let p = f.peers[1];
+    assert(must_reset(p) == false);
+    assert(send_set(cx_d(), 2, p) == sx(false, true));
+    let r = gen(cx_d(), 2, p, sx(false, true), false);
+    assert(r.0 == f2.peers[1]);
+    assert(r.1 == Some(Msg { heads: sx(false, true), need: sx(true, false), have: seq![Have { last_sync: sx(false, false), bloom: sx(false, true) }], changes: sx(false, true) }));
+    assert(f2.peers =~= f.peers.update(1, r.0));
+    assert(f2.q[1] =~= f.q[1].push(r.1.unwrap()));
+    assert(f2.q[0] =~= f.q[0]);
+    assert(f2.q =~= f.q.update(1, f.q[1].push(r.1.unwrap())));
+    assert(sguard(cx_d(), 2, f, cst(5)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(5)));
+}
+proof fn lemma_cx6() ensures snext(cx_d(), 2, cw6(), cst(6), cw7()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw6(); let f2 = cw7();
+    let m = f.q[1][0];
+    let p1 = recv(cx_d(), 2, f.peers[0], m, sx(true, true));
+    let p0 = f.peers[0];
+    assert(p1.doc == f2.peers[0].doc);
+    assert(p1.queue == f2.peers[0].queue);
+    assert(p1.shared_heads == f2.peers[0].shared_heads);
+    assert(p1.last_sent_heads == f2.peers[0].last_sent_heads);
+    assert(p1.their_heads == f2.peers[0].their_heads);
+    assert(p1.their_have == f2.peers[0].their_have);
+    assert(p1.their_need == f2.peers[0].their_need);
+    assert(p1.sent_hashes == f2.peers[0].sent_hashes);
+    assert(p1.in_flight == f2.peers[0].in_flight);
+    assert(p1.have_responded == f2.peers[0].have_responded);
+    assert(p1.needs_reset == f2.peers[0].needs_reset);
+    assert(p1 == f2.peers[0]);
+    assert(f2.peers =~= f.peers.update(0, p1));
+    assert(f2.q[1] =~= f.q[1].subrange(1, f.q[1].len() as int));
+    assert(f2.q[0] =~= f.q[0]);
+    assert(f2.q =~= f.q.update(1, f.q[1].subrange(1, f.q[1].len() as int)));
+    cx_drain(f.peers[0].doc, f.peers[0].queue.union(m.changes), sx(true, true));
+    assert(sguard(cx_d(), 2, f, cst(6)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(6)));
+}
+proof fn lemma_cx7() ensures snext(cx_d(), 2, cw7(), cst(7), cw8()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw7(); let f2 = cw8();
+    let p = f.peers[0];
+    assert(must_reset(p) == false);
+    assert(send_set(cx_d(), 2, p) == sx(false, false));
+    let r = gen(cx_d(), 2, p, sx(true, false), false);
+    assert(r.0 == f2.peers[0]);
+    assert(r.1 == Some(Msg { heads: sx(true, true), need: sx(false, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }], changes: sx(false, false) }));
+    assert(f2.peers =~= f.peers.update(0, r.0));
+    assert(f2.q[0] =~= f.q[0].push(r.1.unwrap()));
+    assert(f2.q[1] =~= f.q[1]);
+    assert(f2.q =~= f.q.update(0, f.q[0].push(r.1.unwrap())));
+    assert(sguard(cx_d(), 2, f, cst(7)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(7)));
+}
+proof fn lemma_cx8() ensures snext(cx_d(), 2, cw8(), cst(8), cw9()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw8(); let f2 = cw9();
+    assert(f2.peers =~= f.peers);
+    assert(f2.q[0] =~= f.q[0].subrange(1, f.q[0].len() as int));
+    assert(f2.q[1] =~= f.q[1]);
+    assert(f2.q =~= f.q.update(0, f.q[0].subrange(1, f.q[0].len() as int)));
+    assert(sguard(cx_d(), 2, f, cst(8)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(8)));
+}
+proof fn lemma_cx9() ensures snext(cx_d(), 2, cw9(), cst(9), cw10()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw9(); let f2 = cw10();
+    let m = f.q[0][0];
+    let p1 = recv(cx_d(), 2, f.peers[1], m, sx(false, true));
+    let p0 = f.peers[1];
+    assert(p1.doc == f2.peers[1].doc);
+    assert(p1.queue == f2.peers[1].queue);
+    assert(p1.shared_heads == f2.peers[1].shared_heads);
+    assert(p1.last_sent_heads == f2.peers[1].last_sent_heads);
+    assert(p1.their_heads == f2.peers[1].their_heads);
+    assert(p1.their_have == f2.peers[1].their_have);
+    assert(p1.their_need == f2.peers[1].their_need);
+    assert(p1.sent_hashes == f2.peers[1].sent_hashes);
+    assert(p1.in_flight == f2.peers[1].in_flight);
+    assert(p1.have_responded == f2.peers[1].have_responded);
+    assert(p1.needs_reset == f2.peers[1].needs_reset);
+    assert(p1 == f2.peers[1]);
+    assert(f2.peers =~= f.peers.update(1, p1));
+    assert(f2.q[0] =~= f.q[0].subrange(1, f.q[0].len() as int));
+    assert(f2.q[1] =~= f.q[1]);
+    assert(f2.q =~= f.q.update(0, f.q[0].subrange(1, f.q[0].len() as int)));
+    cx_drain(f.peers[1].doc, f.peers[1].queue.union(m.changes), sx(false, true));
+    assert(sguard(cx_d(), 2, f, cst(9)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(9)));
+}
+proof fn lemma_cx10() ensures snext(cx_d(), 2, cw10(), cst(10), cw11()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw10(); let f2 = cw11();
+    let p = f.peers[1];
+    assert(must_reset(p) == false);
+    assert(send_set(cx_d(), 2, p) == sx(false, false));
+    let r = gen(cx_d(), 2, p, sx(false, false), false);
+    assert(r.0 == f2.peers[1]);
+    assert(r.1 == Some(Msg { heads: sx(false, true), need: sx(true, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(false, false) }], changes: sx(false, false) }));
+    assert(f2.peers =~= f.peers.update(1, r.0));
+    assert(f2.q[1] =~= f.q[1].push(r.1.unwrap()));
+    assert(f2.q[0] =~= f.q[0]);
+    assert(f2.q =~= f.q.update(1, f.q[1].push(r.1.unwrap())));
+    assert(sguard(cx_d(), 2, f, cst(10)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(10)));
+}
+proof fn lemma_cx11() ensures snext(cx_d(), 2, cw11(), cst(11), cw12()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw11(); let f2 = cw12();
+    let m = f.q[1][0];
+    let p1 = recv(cx_d(), 2, f.peers[0], m, sx(true, true));
+    let p0 = f.peers[0];
+    assert(p1.doc == f2.peers[0].doc);
+    assert(p1.queue == f2.peers[0].queue);
+    assert(p1.shared_heads == f2.peers[0].shared_heads);
+    assert(p1.last_sent_heads == f2.peers[0].last_sent_heads);
+    assert(p1.their_heads == f2.peers[0].their_heads);
+    assert(p1.their_have == f2.peers[0].their_have);
+    assert(p1.their_need == f2.peers[0].their_need);
+    assert(p1.sent_hashes == f2.peers[0].sent_hashes);
+    assert(p1.in_flight == f2.peers[0].in_flight);
+    assert(p1.have_responded == f2.peers[0].have_responded);
+    assert(p1.needs_reset == f2.peers[0].needs_reset);
+    assert(p1 == f2.peers[0]);
+    assert(f2.peers =~= f.peers.update(0, p1));
+    assert(f2.q[1] =~= f.q[1].subrange(1, f.q[1].len() as int));
+    assert(f2.q[0] =~= f.q[0]);
+    assert(f2.q =~= f.q.update(1, f.q[1].subrange(1, f.q[1].len() as int)));
+    cx_drain(f.peers[0].doc, f.peers[0].queue.union(m.changes), sx(true, true));
+    assert(sguard(cx_d(), 2, f, cst(11)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(11)));
+}
+proof fn lemma_cx12() ensures snext(cx_d(), 2, cw12(), cst(12), cw13()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw12(); let f2 = cw13();
+    let p = f.peers[0];
+    assert(must_reset(p) == false);
+    assert(send_set(cx_d(), 2, p) == sx(false, false));
+    let r = gen(cx_d(), 2, p, sx(true, false), false);
+    assert(r.0 == f2.peers[0]);
+    assert(r.1 == Some(Msg { heads: sx(true, true), need: sx(false, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }], changes: sx(false, false) }));
+    assert(f2.peers =~= f.peers.update(0, r.0));
+    assert(f2.q[0] =~= f.q[0].push(r.1.unwrap()));
+    assert(f2.q[1] =~= f.q[1]);
+    assert(f2.q =~= f.q.update(0, f.q[0].push(r.1.unwrap())));
+    assert(sguard(cx_d(), 2, f, cst(12)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(12)));
+}
+proof fn lemma_cx13() ensures snext(cx_d(), 2, cw13(), cst(13), cw14()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw13(); let f2 = cw14();
+    let m = f.q[0][0];
+    let p1 = recv(cx_d(), 2, f.peers[1], m, sx(false, true));
+    let p0 = f.peers[1];
+    assert(p1.doc == f2.peers[1].doc);
+    assert(p1.queue == f2.peers[1].queue);
+    assert(p1.shared_heads == f2.peers[1].shared_heads);
+    assert(p1.last_sent_heads == f2.peers[1].last_sent_heads);
+    assert(p1.their_heads == f2.peers[1].their_heads);
+    assert(p1.their_have == f2.peers[1].their_have);
+    assert(p1.their_need == f2.peers[1].their_need);
+    assert(p1.sent_hashes == f2.peers[1].sent_hashes);
+    assert(p1.in_flight == f2.peers[1].in_flight);
+    assert(p1.have_responded == f2.peers[1].have_responded);
+    assert(p1.needs_reset == f2.peers[1].needs_reset);
+    assert(p1 == f2.peers[1]);
+    assert(f2.peers =~= f.peers.update(1, p1));
+    assert(f2.q[0] =~= f.q[0].subrange(1, f.q[0].len() as int));
+    assert(f2.q[1] =~= f.q[1]);
+    assert(f2.q =~= f.q.update(0, f.q[0].subrange(1, f.q[0].len() as int)));
+    cx_drain(f.peers[1].doc, f.peers[1].queue.union(m.changes), sx(false, true));
+    assert(sguard(cx_d(), 2, f, cst(13)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(13)));
+}
+proof fn lemma_cx14() ensures snext(cx_d(), 2, cw14(), cst(14), cw15()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw14(); let f2 = cw15();
+    let p = f.peers[1];
+    assert(must_reset(p) == false);
+    assert(send_set(cx_d(), 2, p) == sx(false, false));
+    let r = gen(cx_d(), 2, p, sx(false, false), false);
+    assert(r.0 == f2.peers[1]);
+    assert(r.1 == Some(Msg { heads: sx(false, true), need: sx(true, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(false, false) }], changes: sx(false, false) }));
+    assert(f2.peers =~= f.peers.update(1, r.0));
+    assert(f2.q[1] =~= f.q[1].push(r.1.unwrap()));
+    assert(f2.q[0] =~= f.q[0]);
+    assert(f2.q =~= f.q.update(1, f.q[1].push(r.1.unwrap())));
+    assert(sguard(cx_d(), 2, f, cst(14)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(14)));
+}
+proof fn lemma_cx15() ensures snext(cx_d(), 2, cw15(), cst(15), cw16()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw15(); let f2 = cw16();
+    let m = f.q[1][0];
+    let p1 = recv(cx_d(), 2, f.peers[0], m, sx(true, true));
+    let p0 = f.peers[0];
+    assert(p1.doc == f2.peers[0].doc);
+    assert(p1.queue == f2.peers[0].queue);
+    assert(p1.shared_heads == f2.peers[0].shared_heads);
+    assert(p1.last_sent_heads == f2.peers[0].last_sent_heads);
+    assert(p1.their_heads == f2.peers[0].their_heads);
+    assert(p1.their_have == f2.peers[0].their_have);
+    assert(p1.their_need == f2.peers[0].their_need);
+    assert(p1.sent_hashes == f2.peers[0].sent_hashes);
+    assert(p1.in_flight == f2.peers[0].in_flight);
+    assert(p1.have_responded == f2.peers[0].have_responded);
+    assert(p1.needs_reset == f2.peers[0].needs_reset);
+    assert(p1 == f2.peers[0]);
+    assert(f2.peers =~= f.peers.update(0, p1));
+    assert(f2.q[1] =~= f.q[1].subrange(1, f.q[1].len() as int));
+    assert(f2.q[0] =~= f.q[0]);
+    assert(f2.q =~= f.q.update(1, f.q[1].subrange(1, f.q[1].len() as int)));
+    cx_drain(f.peers[0].doc, f.peers[0].queue.union(m.changes), sx(true, true));
+    assert(sguard(cx_d(), 2, f, cst(15)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(15)));
+}
+proof fn lemma_cx16() ensures snext(cx_d(), 2, cw16(), cst(16), cw17()),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    let f = cw16(); let f2 = cw17();
+    let p = f.peers[0];
+    assert(must_reset(p) == false);
+    assert(send_set(cx_d(), 2, p) == sx(false, false));
+    let r = gen(cx_d(), 2, p, sx(true, false), false);
+    assert(r.0 == f2.peers[0]);
+    assert(r.1 == Some(Msg { heads: sx(true, true), need: sx(false, false), have: seq![Have { last_sync: sx(false, true), bloom: sx(true, false) }], changes: sx(false, false) }));
+    assert(f2.peers =~= f.peers.update(0, r.0));
+    assert(f2.q[0] =~= f.q[0].push(r.1.unwrap()));
+    assert(f2.q[1] =~= f.q[1]);
+    assert(f2.q =~= f.q.update(0, f.q[0].push(r.1.unwrap())));
+    assert(sguard(cx_d(), 2, f, cst(16)));
+    assert(f2 == sapply(cx_d(), 2, f, cst(16)));
+}
+// ---- run ----
+pub open spec fn cw_at(k: nat) -> FW {
+    if k == 0 { cw0() } else
+    if k == 1 { cw1() } else
+    if k == 2 { cw2() } else
+    if k == 3 { cw3() } else
+    if k == 4 { cw4() } else
+    if k == 5 { cw5() } else
+    if k == 6 { cw6() } else
+    if k == 7 { cw7() } else
+    if k == 8 { cw8() } else
+    if k == 9 { cw9() } else
+    if k == 10 { cw10() } else
+    if k == 11 { cw11() } else
+    if k == 12 { cw12() } else
+    if k == 13 { cw13() } else
+    if k == 14 { cw14() } else
+    if k == 15 { cw15() } else
+    if k == 16 { cw16() } else
+    if k == 17 { cw17() } else { cw0() }
+}
+
+// ---- the infinite run: prefix cw0..cw13, then the 4-step cycle cw13 -> cw14 -> cw15 -> cw16 -> cw17 == cw13 ----
+proof fn lemma_cx_loop() ensures cw17() == cw13(),
+{
+    broadcast use bc_closure, bc_heads, bc_missing, sx_contains, sx_eq, sx_union, sx_inter, sx_diff, sx_sub, sx_bounded, cx_closed_b, sx_empty, cx_hts1;
+    assert(cw17().peers =~= cw13().peers);
+    assert(cw17().q[0] =~= cw13().q[0]);
+    assert(cw17().q[1] =~= cw13().q[1]);
+    assert(cw17().q =~= cw13().q);
+}
+pub open spec fn cidx(k: nat) -> nat { if k <= 13 { k } else { (13 + (k - 13) % 4) as nat } }
+pub open spec fn cnx(i: nat) -> nat { if i < 16 { (i + 1) as nat } else { 13nat } }
+pub open spec fn cws(k: nat) -> FW { cw_at(cidx(k)) }
+pub open spec fn csts(k: nat) -> SStep { cst(cidx(k) as int) }
+proof fn lemma_cidx_succ(k: nat) ensures cidx(k) <= 16, cidx((k + 1) as nat) == cnx(cidx(k)),
+{
+    if k >= 13 { assert((k - 13) % 4 < 4); assert(((k + 1) - 13) % 4 == if (k - 13) % 4 < 3 { (k - 13) % 4 + 1 } else { 0 }); }
+}
+proof fn lemma_cx_step(i: nat)
+    requires i <= 16, ensures snext(cx_d(), 2, cw_at(i), cst(i as int), cw_at(cnx(i))),
+{
+    lemma_cx0(); lemma_cx1(); lemma_cx2(); lemma_cx3(); lemma_cx4(); lemma_cx5(); lemma_cx6(); lemma_cx7(); lemma_cx8();
+    lemma_cx9(); lemma_cx10(); lemma_cx11(); lemma_cx12(); lemma_cx13(); lemma_cx14(); lemma_cx15(); lemma_cx16();
+    lemma_cx_loop();
+}
+pub open spec fn consumes(st: SStep, i: int) -> bool {
+    match st { SStep::Recv { who, .. } => 1 - who == i, SStep::DropRecv { who, .. } => 1 - who == i, _ => false }
+}
+proof fn lemma_cx_unequal(i: nat)
+    requires i <= 16, ensures cw_at(i).peers[0].doc != cw_at(i).peers[1].doc,
+{
+    broadcast use sx_eq;
+    assert(cw_at(i).peers[0].doc == sx(true, false) || cw_at(i).peers[0].doc == sx(true, true));
+}
+proof fn lemma_cx_fair(i: nat, q: int)
+    requires i <= 16, 0 <= q < 2, cw_at(i).q[q].len() > 0,
+    ensures consumes(cst(i as int), q) || consumes(cst(cnx(i) as int), q) || consumes(cst(cnx(cnx(i)) as int), q)
+        || consumes(cst(cnx(cnx(cnx(i))) as int), q),
+{}
+
+// THEOREM (samod as written, ONE silent drop): there is a connection start (two fresh sync states, empty queues, documents
+// {0} and {1}, no dependencies) and an infinite run of session steps such that
+//  - every step is a legal session step (snext); the steps are only Gen, Recv (always followed by the same peer's Gen:
+//    eager generation) and exactly one DropRecv with touch=false, at step 8 (a change-carrying message vanishes);
+//  - the run is fair: whenever a queue is nonempty, one of the next four steps consumes it;
+//  - the two documents are different at every point of the run.
+pub proof fn theorem_samod_drop_no_liveness()
+    ensures
+        wf(cx_d(), 2), s_init(cws(0), cx_d(), 2),
+        forall|k: nat| #[trigger] snext(cx_d(), 2, cws(k), csts(k), cws((k + 1) as nat)),
+        forall|k: nat| #[trigger] cws(k).peers[0].doc != cws(k).peers[1].doc,
+        forall|k: nat| (csts(k) is Gen || csts(k) is Recv || (csts(k) is DropRecv && k == 8)),
+        forall|k: nat| #[trigger] csts(k) is DropRecv ==> k == 8,
+        forall|k: nat| csts(k) is Recv ==> (csts((k + 1) as nat) is Gen && csts((k + 1) as nat)->Gen_who == csts(k)->Recv_who),
+        forall|k: nat, q: int| 0 <= q < 2 && #[trigger] cws(k).q[q].len() > 0 ==>
+            consumes(csts(k), q) || consumes(csts((k + 1) as nat), q) || consumes(csts((k + 2) as nat), q) || consumes(csts((k + 3) as nat), q),
+{
+    broadcast use sx_eq, sx_empty, cx_closed_b, sx_bounded;
+    assert forall|k: nat| #[trigger] snext(cx_d(), 2, cws(k), csts(k), cws((k + 1) as nat)) by {
+        lemma_cidx_succ(k);
+        lemma_cx_step(cidx(k));
+    }
+    assert forall|k: nat| #[trigger] cws(k).peers[0].doc != cws(k).peers[1].doc by { lemma_cidx_succ(k); lemma_cx_unequal(cidx(k)); }
+    assert forall|k: nat| #[trigger] csts(k) is DropRecv implies k == 8 by { lemma_cidx_succ(k); }
+    assert forall|k: nat| (csts(k) is Gen || csts(k) is Recv || (csts(k) is DropRecv && k == 8)) by { lemma_cidx_succ(k); }
+    assert forall|k: nat| csts(k) is Recv implies (csts((k + 1) as nat) is Gen && csts((k + 1) as nat)->Gen_who == csts(k)->Recv_who) by {
+        lemma_cidx_succ(k); lemma_cidx_succ((k + 1) as nat);
+    }
+    assert forall|k: nat, q: int| 0 <= q < 2 && #[trigger] cws(k).q[q].len() > 0 implies
+        consumes(csts(k), q) || consumes(csts((k + 1) as nat), q) || consumes(csts((k + 2) as nat), q) || consumes(csts((k + 3) as nat), q) by {
+        lemma_cidx_succ(k); lemma_cidx_succ((k + 1) as nat); lemma_cidx_succ((k + 2) as nat); lemma_cidx_succ((k + 3) as nat);
+        lemma_cx_fair(cidx(k), q);
+    }
+    let fw = cws(0);
+    assert(fw == cw0());
+    assert(s_init(cw0(), cx_d(), 2)) by {
+        assert(fw.peers.len() == 2);
+        assert forall|i: int| 0 <= i < 2 implies (#[trigger] fw.peers[i] == fresh(fw.peers[i], false) && fw.peers[i].queue == ISet::<int>::empty()
+             && closed(cx_d(), fw.peers[i].doc) && bounded(fw.peers[i].doc, 2)) by {
+            assert(fw.peers[i] == cw0().peers[i]);
+        }
+    }
+}
+
+}
