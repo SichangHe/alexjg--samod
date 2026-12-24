@@ -198,6 +198,11 @@ impl PeerDocConnection {
         self.share_config().is_some_and(|config| config.can_write())
     }
 
+    pub(super) fn can_request(&self) -> bool {
+        self.share_config()
+            .is_some_and(|config| config.can_request())
+    }
+
     pub(super) fn can_send(&self) -> bool {
         self.can_read()
             && (self.has_requested

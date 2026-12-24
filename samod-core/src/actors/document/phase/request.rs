@@ -173,6 +173,17 @@ impl Request {
         }
     }
 
+    /// Our request got no answer in time: allow sending it again. Without this a
+    /// lost first request is never repeated, and a peer which has the document
+    /// but does not announce it stays silent too.
+    pub(crate) fn on_sync_timeout(&mut self, conn_id: ConnectionId) {
+        if let Some(peer) = self.peer_states.get_mut(&conn_id)
+            && matches!(peer.state, PeerState::Requesting(Requesting::Sent))
+        {
+            peer.state = PeerState::Requesting(Requesting::AwaitingSend);
+        }
+    }
+
     pub(crate) fn generate_messages(
         &mut self,
         now: UnixTimestamp,
