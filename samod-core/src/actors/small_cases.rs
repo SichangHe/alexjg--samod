@@ -655,6 +655,11 @@ fn parts(g: &Graph, nodes: &[u32], keep: &dyn Fn(u32, &Edge) -> bool) -> Vec<Vec
 fn bad_part(g: &Graph, case: &Case) -> Option<Vec<u32>> {
     let start: Vec<u32> = (0..g.edges.len() as u32).filter(|i| !g.goal[*i as usize] && !g.waiting[*i as usize]).collect();
     let mut work: Vec<(Vec<u32>, u32)> = vec![(start, 0)];
+    if !case.timers {
+        // every message arrives: any circle is bad
+        let has_circle = |p: &Vec<u32>| p.len() > 1 || g.edges[p[0] as usize].iter().any(|e| e.to == p[0]);
+        return parts(g, &work[0].0, &|_, _| true).into_iter().find(has_circle);
+    }
     while let Some((nodes, silent)) = work.pop() {
         // no message of the set `silent` may be made in this part
         let keep = |_: u32, e: &Edge| e.made & silent == 0;
@@ -723,6 +728,12 @@ fn check(case: &Case) -> Report {
     let stuck = (0..g.edges.len())
         .find(|i| g.edges[*i].is_empty() && !g.goal[*i] && replay(case, &g.path(*i as u32)).events().is_empty())
         .map(|i| format!("{:?}", g.path(i as u32)));
+    if std::env::var("EARLY").is_ok() {
+        // somebody has the document, but a user is told that nobody has it
+        let early = |i: &usize| replay(case, &g.path(*i as u32)).nodes.iter().any(|n| n.told_unavailable());
+        let early: Vec<_> = (0..g.edges.len()).filter(early).map(|i| g.path(i as u32)).collect();
+        println!("{}: told too early in {} states; first: {:?}", case.name, early.len(), early.first());
+    }
     if std::env::var("DIGEST").is_ok() {
         println!("{}: {} comparisons of states that look the same", case.name, check_digest(&g, case));
     }
@@ -807,10 +818,12 @@ fn cases() -> Vec<Case> {
         Case { name: "f1 three in a row", has: vec![vec![], vec![], vec![(2, 1)]], ..three() },
         Case { name: "f2 three in a row, nobody has it", has: vec![vec![], vec![], vec![]], fair: Fair::EachKind, ..three() },
         Case { name: "f3 three in a row, the middle has it", has: vec![vec![], vec![(2, 1)], vec![]], share: vec![RW, QUIET, RW], find: vec![0, 2], ..three() },
+        Case { name: "f4 three in a row, the last has it, the others ask", links: vec![(1, 0), (0, 2)], has: vec![vec![], vec![], vec![(2, 1)]], find: vec![0, 1], ..three() },
     ]
 }
 
-/// CASE: part of a name; CAP: messages in a link; NO_TIMER: samod without the timeout, and nothing gets lost.
+/// CASE: part of a name; CAP: messages in a link; NO_TIMER: samod without the timeout, and nothing gets lost; EARLY: also count
+/// the states in which a user is told that nobody has the document although somebody has it.
 #[test]
 #[ignore = "for use by hand; the big cases take minutes and need --release"]
 fn explore_cases() {
@@ -818,9 +831,10 @@ fn explore_cases() {
     let pick = std::env::var("CASE").unwrap_or_default();
     let cap: Option<usize> = std::env::var("CAP").ok().and_then(|s| s.parse().ok());
     for c in cases() {
-        if c.name.contains(&pick) {
+        // f4 has too many orders with the timeout, so it runs only without
+        if c.name.contains(&pick) && !(timers && c.name.starts_with("f4")) {
             let r = check(&Case { cap: cap.unwrap_or(c.cap), timers, ..c });
-            // (without the timeout a search in case b2 never ends)
+            // (without the timeout a search in the cases b2, b5 and e4 can wait for ever)
             assert!(!timers || (r.bad, r.undone) == (None, None), "{}", c.name);
         }
     }
