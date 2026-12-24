@@ -46,6 +46,7 @@ proof fn lemma_gen_quiet(d: Deps, n: int, p: Peer, bloom: ISet<int>)
         (gen(d, n, p, bloom, false).1 is Some) ==> (gen(d, n, p, bloom, false).0.in_flight
             && gen(d, n, p, bloom, false).1.unwrap().heads == heads(d, p.doc)),
 {
+    lemma_sends(d, n, p, bloom);
     let r = gen(d, n, p, bloom, false);
     let oh = heads(d, p.doc);
     if r.1 is None {

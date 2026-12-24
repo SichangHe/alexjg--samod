@@ -150,6 +150,7 @@ proof fn lemma_cx0() ensures snext(cx_d(), 2, cw0(), cst(0), cw1()),
     let f = cw0(); let f2 = cw1();
     let p = f.peers[0];
     assert(must_reset(p) == false);
+    reveal(whole);
     assert(send_set(cx_d(), 2, p) == sx(false, false));
     let r = gen(cx_d(), 2, p, sx(true, false), false);
     assert(r.0 == f2.peers[0]);
@@ -167,6 +168,7 @@ proof fn lemma_cx1() ensures snext(cx_d(), 2, cw1(), cst(1), cw2()),
     let f = cw1(); let f2 = cw2();
     let p = f.peers[1];
     assert(must_reset(p) == false);
+    reveal(whole);
     assert(send_set(cx_d(), 2, p) == sx(false, false));
     let r = gen(cx_d(), 2, p, sx(false, true), false);
     assert(r.0 == f2.peers[1]);
@@ -211,6 +213,7 @@ proof fn lemma_cx3() ensures snext(cx_d(), 2, cw3(), cst(3), cw4()),
     let f = cw3(); let f2 = cw4();
     let p = f.peers[0];
     assert(must_reset(p) == false);
+    reveal(whole);
     assert(send_set(cx_d(), 2, p) == sx(true, false));
     let r = gen(cx_d(), 2, p, sx(true, false), false);
     assert(r.0 == f2.peers[0]);
@@ -255,6 +258,7 @@ proof fn lemma_cx5() ensures snext(cx_d(), 2, cw5(), cst(5), cw6()),
     let f = cw5(); let f2 = cw6();
     let p = f.peers[1];
     assert(must_reset(p) == false);
+    reveal(whole);
     assert(send_set(cx_d(), 2, p) == sx(false, true));
     let r = gen(cx_d(), 2, p, sx(false, true), false);
     assert(r.0 == f2.peers[1]);
@@ -299,6 +303,7 @@ proof fn lemma_cx7() ensures snext(cx_d(), 2, cw7(), cst(7), cw8()),
     let f = cw7(); let f2 = cw8();
     let p = f.peers[0];
     assert(must_reset(p) == false);
+    reveal(whole);
     assert(send_set(cx_d(), 2, p) == sx(false, false));
     let r = gen(cx_d(), 2, p, sx(true, false), false);
     assert(r.0 == f2.peers[0]);
@@ -354,6 +359,7 @@ proof fn lemma_cx10() ensures snext(cx_d(), 2, cw10(), cst(10), cw11()),
     let f = cw10(); let f2 = cw11();
     let p = f.peers[1];
     assert(must_reset(p) == false);
+    reveal(whole);
     assert(send_set(cx_d(), 2, p) == sx(false, false));
     let r = gen(cx_d(), 2, p, sx(false, false), false);
     assert(r.0 == f2.peers[1]);
@@ -398,6 +404,7 @@ proof fn lemma_cx12() ensures snext(cx_d(), 2, cw12(), cst(12), cw13()),
     let f = cw12(); let f2 = cw13();
     let p = f.peers[0];
     assert(must_reset(p) == false);
+    reveal(whole);
     assert(send_set(cx_d(), 2, p) == sx(false, false));
     let r = gen(cx_d(), 2, p, sx(true, false), false);
     assert(r.0 == f2.peers[0]);
@@ -442,6 +449,7 @@ proof fn lemma_cx14() ensures snext(cx_d(), 2, cw14(), cst(14), cw15()),
     let f = cw14(); let f2 = cw15();
     let p = f.peers[1];
     assert(must_reset(p) == false);
+    reveal(whole);
     assert(send_set(cx_d(), 2, p) == sx(false, false));
     let r = gen(cx_d(), 2, p, sx(false, false), false);
     assert(r.0 == f2.peers[1]);
@@ -486,6 +494,7 @@ proof fn lemma_cx16() ensures snext(cx_d(), 2, cw16(), cst(16), cw17()),
     let f = cw16(); let f2 = cw17();
     let p = f.peers[0];
     assert(must_reset(p) == false);
+    reveal(whole);
     assert(send_set(cx_d(), 2, p) == sx(false, false));
     let r = gen(cx_d(), 2, p, sx(true, false), false);
     assert(r.0 == f2.peers[0]);

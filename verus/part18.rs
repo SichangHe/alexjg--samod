@@ -8,6 +8,7 @@
 // one answering the other's first messages all at once (`first`, `solo`). If neither peer ever speaks, there is no run.
 // Limits: `total` counts messages on their way; no message may be dropped (part 17 shows
 // a stall otherwise), and the sync state is not reset in the middle of a connection (a repeated request, or a permission change).
+// A message may carry single changes or the whole saved document with all queued changes (model_base.rs, `whole`).
 // Small cases, all orders and Bloom filters, without Verus: python3 longest.py < explore.py
 //
 // Why. (1) A delivery consumes one message and creates at most one, so the number of messages in flight never grows.
@@ -56,11 +57,13 @@ proof fn lemma_gen_out(d: Deps, n: int, p: Peer, bloom: ISet<int>)
         &&& r.0.doc == p.doc && r.0.queue == p.queue && r.0.their_heads == p.their_heads
         &&& r.1 is None ==> r.0 == p
         &&& r.1 is Some ==> r.1.unwrap().heads == heads(d, p.doc) && r.1.unwrap().need == nneed(d, n, p)
-            && r.1.unwrap().changes == send_set(d, n, p) && r.0.sent_hashes == p.sent_hashes.union(send_set(d, n, p))
+            && r.1.unwrap().changes == carries(d, n, p, bloom) && r.0.sent_hashes == p.sent_hashes.union(sends(d, n, p, bloom))
+            && send_set(d, n, p).subset_of(r.1.unwrap().changes) && sends(d, n, p, bloom).subset_of(r.1.unwrap().changes)
             && r.0.in_flight && minv(d, n, r.1.unwrap())
     }),
 {
     let r = gen(d, n, p, bloom, false);
+    lemma_sends(d, n, p, bloom);
     if r.1 is Some {
         let m = r.1.unwrap();
         assert forall|x: int| #[trigger] m.need.contains(x) implies !p.doc.contains(x) by {
@@ -517,6 +520,13 @@ proof fn lemma_same_step(d: Deps, n: int, fw: FW, fw2: FW)
             assert(p1.last_sent_heads == h);
             assert(send_set(d, n, p1) =~= ISet::<int>::empty()) by { lemma_nothing_to_send(d, n, p1.doc, m); }
             assert(p1.their_heads == Some(h) && p1.have_responded);
+            lemma_sends(d, n, p1, bloom);
+            if whole(d, n, p1, bloom) {
+                let e = ISet::<int>::empty();
+                assert(h == e); assert(heads(d, e) =~= e);
+                lemma_heads_determine(d, n, p1.doc, e);
+            }
+            assert(sends(d, n, p1, bloom) =~= ISet::<int>::empty());
             assert(false);
         }
     }

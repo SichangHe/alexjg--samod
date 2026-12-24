@@ -84,6 +84,7 @@ for i,inf in enumerate(info):
         who=inf[1]
         print("    let p = f.peers[%d];"%who)
         print("    assert(must_reset(p) == %s);"%str(inf[4][0]).lower())
+        print("    reveal(whole);")
         print("    assert(send_set(cx_d(), 2, p) == %s);"%inf[4][1])
         print("    let r = gen(cx_d(), 2, p, %s, false);"%inf[2])
         print("    assert(r.0 == f2.peers[%d]);"%who)

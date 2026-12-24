@@ -39,17 +39,19 @@ def mk(n, deps):
         if p['their_have'] is not None and p['their_need'] is not None:
             return hts(p['doc'],p['their_have'],p['their_need'])-p['sent']
         return frozenset()
-    def gen(p,bloom):
+    def gen(p,bloom,whole=False):
         oh=heads(p['doc'])
         need=missing(p['doc'],p['queue'],p['their_heads'] or frozenset())
         have=((closure_ls(p),bloom),) if need<=(p['their_heads'] or frozenset()) else ()
         if must_reset(p):
             return p,(oh,frozenset(),(),frozenset())
         send=send_set(p)
+        chg=send
+        if whole and (p['their_heads']==frozenset() or send): send=p['doc'];chg=p['doc']|p['queue']  # the saved document
         if p['lsh']==oh and p['hr'] and ((p['their_heads']==oh and not send) or p['inflight']):
             return p,None
         p2=dict(p); p2.update(lsh=oh,sent=p['sent']|send,inflight=True,hr=True,nr=False)
-        return p2,(oh,need,have,send)
+        return p2,(oh,need,have,chg)
     def closure_ls(p): return p['shared']
     def drain(s,pool):
         s=set(s); ch=True
@@ -91,8 +93,9 @@ def run(n,deps,d0,d1,mode):
         res=[]
         # first check whether None independent of bloom
         for b in blooms(p):
-            p2,m=gen(p,b)
-            res.append((p2,q+((m,) if m else ())))
+            for whole in (False,True):
+                p2,m=gen(p,b,whole)
+                res.append((p2,q+((m,) if m else ())))
         return res
     start=[]
     # initial: both gen

@@ -75,6 +75,25 @@ pub open spec fn report_in_sync(d: Deps, n: int, p: Peer) -> bool {
     !must_reset(p) && p.last_sent_heads == oh && p.have_responded && p.their_heads == Some(oh)
         && send_set(d, n, p) == ISet::<int>::empty()
 }
+// WHOLE DOCUMENT. Automerge may send its saved document instead of the single changes: every applied change plus everything
+// still queued. It does so if the peer said that it has nothing, or if more than a third of all changes is to be sent (so at
+// least one). `may_whole` is the part of this condition that the proofs need. The choice itself is left open: gen takes it if
+// `bloom` contains -1. No change has the number -1, so this mark means nothing else, and "for every bloom" covers both choices.
+pub open spec fn may_whole(d: Deps, n: int, p: Peer) -> bool { p.their_heads == Some(ISet::<int>::empty()) || send_set(d, n, p) != ISet::<int>::empty() }
+#[verifier::opaque]
+pub open spec fn whole(d: Deps, n: int, p: Peer, bloom: ISet<int>) -> bool { bloom.contains(-1) && may_whole(d, n, p) }
+// the changes marked as sent, and the changes in the message
+proof fn lemma_sends(d: Deps, n: int, p: Peer, bloom: ISet<int>)
+    ensures sends(d, n, p, bloom).subset_of(p.doc), send_set(d, n, p).subset_of(sends(d, n, p, bloom)),
+        sends(d, n, p, bloom).subset_of(carries(d, n, p, bloom)), carries(d, n, p, bloom).subset_of(p.doc.union(p.queue)),
+        sends(d, n, p, bloom) == ISet::<int>::empty() ==> send_set(d, n, p) == ISet::<int>::empty(),
+        whole(d, n, p, bloom) ==> may_whole(d, n, p),
+{
+    reveal(whole); lemma_send_subset(d, n, p);
+    if sends(d, n, p, bloom) == ISet::<int>::empty() { assert(send_set(d, n, p) =~= ISet::<int>::empty()); }
+}
+pub open spec fn sends(d: Deps, n: int, p: Peer, bloom: ISet<int>) -> ISet<int> { if whole(d, n, p, bloom) { p.doc } else { send_set(d, n, p) } }
+pub open spec fn carries(d: Deps, n: int, p: Peer, bloom: ISet<int>) -> ISet<int> { if whole(d, n, p, bloom) { p.doc.union(p.queue) } else { send_set(d, n, p) } }
 pub open spec fn gen(d: Deps, n: int, p: Peer, bloom: ISet<int>, fake: bool) -> (Peer, Option<Msg>) {
     let oh = heads(d, p.doc);
     let need = missing(d, n, p.doc, p.queue, opt_set(p.their_heads));
@@ -82,7 +101,7 @@ pub open spec fn gen(d: Deps, n: int, p: Peer, bloom: ISet<int>, fake: bool) -> 
     if must_reset(p) {
         (p, Some(Msg { heads: oh, need: ISet::empty(), have: Seq::empty(), changes: ISet::empty() }))
     } else {
-        let send = send_set(d, n, p);
+        let send = sends(d, n, p, bloom);
         if p.last_sent_heads == oh && p.have_responded
             && ((p.their_heads == Some(oh) && send == ISet::<int>::empty()) || p.in_flight) {
             (p, None)
@@ -90,7 +109,7 @@ pub open spec fn gen(d: Deps, n: int, p: Peer, bloom: ISet<int>, fake: bool) -> 
             let hts = if p.needs_reset && fake { ISet::empty() } else { oh };
             let p2 = Peer { last_sent_heads: oh, sent_hashes: p.sent_hashes.union(send), in_flight: true,
                             have_responded: true, needs_reset: false, ..p };
-            (p2, Some(Msg { heads: hts, need: need, have: have, changes: send }))
+            (p2, Some(Msg { heads: hts, need: need, have: have, changes: carries(d, n, p, bloom) }))
         }
     }
 }
@@ -407,7 +426,7 @@ pub open spec fn xinv_p(d: Deps, n: int, w: World, i: int) -> bool {
     && p.shared_heads.subset_of(o.doc)
     && (match p.their_have { Some(h) => forall|k: int| 0 <= k < h.len() ==> #[trigger] h[k].last_sync.subset_of(p.doc), None => true })
     && (forall|m: Msg| #[trigger] w.net[i].contains(m) ==>
-          m.changes.subset_of(p.doc) && bounded(m.changes, n)
+          m.changes.subset_of(p.doc.union(o.doc)) && bounded(m.changes, n)
           && (forall|k: int| 0 <= k < m.have.len() ==> #[trigger] m.have[k].last_sync.subset_of(o.doc)))
 }
 pub open spec fn xinv(d: Deps, n: int, w: World) -> bool {
@@ -432,15 +451,15 @@ proof fn lemma_gen_props(d: Deps, n: int, p: Peer, bloom: ISet<int>, fake: bool)
         gen(d, n, p, bloom, fake).0.their_have == p.their_have,
         gen(d, n, p, bloom, fake).1 is Some ==> ({
             let m = gen(d, n, p, bloom, fake).1.unwrap();
-            m.changes.subset_of(p.doc)
+            m.changes.subset_of(p.doc.union(p.queue))
             && (forall|k: int| 0 <= k < m.have.len() ==> #[trigger] m.have[k].last_sync.subset_of(p.shared_heads))
         }),
 {
-    lemma_send_subset(d, n, p);
+    lemma_sends(d, n, p, bloom);
     let r = gen(d, n, p, bloom, fake);
     if r.1 is Some {
         let m = r.1.unwrap();
-        assert(m.changes.subset_of(p.doc));
+        assert(m.changes.subset_of(p.doc.union(p.queue)));
         assert forall|k: int| 0 <= k < m.have.len() implies #[trigger] m.have[k].last_sync.subset_of(p.shared_heads) by {
             assert(m.have[k].last_sync == p.shared_heads);
         }
@@ -512,10 +531,10 @@ pub proof fn lemma_xstep(d: Deps, n: int, w: World, st: Step, w2: World)
                     }
                 }
                 assert forall|m: Msg| #[trigger] w2.net[i].contains(m) implies
-                    m.changes.subset_of(w2.peers[i].doc) && bounded(m.changes, n)
+                    m.changes.subset_of(w2.peers[i].doc.union(w2.peers[1 - i].doc)) && bounded(m.changes, n)
                     && (forall|k: int| 0 <= k < m.have.len() ==> #[trigger] m.have[k].last_sync.subset_of(w2.peers[1 - i].doc)) by {
                     assert(w.net[i].contains(m));
-                    sub_tr(m.changes, pi.doc, w2.peers[i].doc);
+                    sub_tr(m.changes, pi.doc.union(oi.doc), w2.peers[i].doc.union(w2.peers[1 - i].doc));
                     assert forall|k: int| 0 <= k < m.have.len() implies #[trigger] m.have[k].last_sync.subset_of(w2.peers[1 - i].doc) by {
                         sub_tr(m.have[k].last_sync, oi.doc, w2.peers[1 - i].doc);
                     }
@@ -530,16 +549,16 @@ pub proof fn lemma_xstep(d: Deps, n: int, w: World, st: Step, w2: World)
                 assert(w2.peers[i] == if i == who { r.0 } else { w.peers[i] });
                 assert(w2.peers[1 - i] == if 1 - i == who { r.0 } else { w.peers[1 - i] });
                 assert forall|m: Msg| #[trigger] w2.net[i].contains(m) implies
-                    m.changes.subset_of(w2.peers[i].doc) && bounded(m.changes, n)
+                    m.changes.subset_of(w2.peers[i].doc.union(w2.peers[1 - i].doc)) && bounded(m.changes, n)
                     && (forall|k: int| 0 <= k < m.have.len() ==> #[trigger] m.have[k].last_sync.subset_of(w2.peers[1 - i].doc)) by {
                     if i == who {
                         match r.1 {
                             Some(m0) => {
                                 assert(w2.net[i] == w.net[i].insert(m0));
                                 if m0 == m {
-                                    assert(m.changes.subset_of(p.doc));
+                                    assert(m.changes.subset_of(p.doc.union(p.queue)));
                                     assert forall|x: int| m.changes.contains(x) implies 0 <= x && x < n by {
-                                        assert(p.doc.contains(x));
+                                        assert(p.doc.contains(x) || p.queue.contains(x));
                                     }
                                     assert forall|k: int| 0 <= k < m.have.len() implies #[trigger] m.have[k].last_sync.subset_of(w2.peers[1 - i].doc) by {
                                         assert(m.have[k].last_sync.subset_of(p.shared_heads));
@@ -557,11 +576,11 @@ pub proof fn lemma_xstep(d: Deps, n: int, w: World, st: Step, w2: World)
             let q = 1 - who;
             let p2 = recv(d, n, p, m, s2);
             assert(w.net[q].contains(m));
-            assert(m.changes.subset_of(w.peers[q].doc) && bounded(m.changes, n));
+            assert(m.changes.subset_of(w.peers[q].doc.union(p.doc)) && bounded(m.changes, n));
             assert(p.doc.subset_of(s2));
             let pool = p.queue.union(m.changes);
-            assert(pool.subset_of(w.peers[q].doc)) by {
-                assert forall|x: int| pool.contains(x) implies w.peers[q].doc.contains(x) by {
+            assert(pool.subset_of(w.peers[q].doc.union(p.doc))) by {
+                assert forall|x: int| pool.contains(x) implies w.peers[q].doc.union(p.doc).contains(x) by {
                     if p.queue.contains(x) { assert(p.queue.subset_of(w.peers[q].doc)); }
                 }
             }
@@ -608,7 +627,7 @@ pub proof fn lemma_xstep(d: Deps, n: int, w: World, st: Step, w2: World)
                             assert(h == m.have);
                         } }, None => {} }
                     assert forall|m2: Msg| #[trigger] w2.net[i].contains(m2) implies
-                        m2.changes.subset_of(p2.doc) && bounded(m2.changes, n)
+                        m2.changes.subset_of(p2.doc.union(w2.peers[1 - i].doc)) && bounded(m2.changes, n)
                         && (forall|k: int| 0 <= k < m2.have.len() ==> #[trigger] m2.have[k].last_sync.subset_of(w2.peers[1 - i].doc)) by {
                         assert(w.net[i].contains(m2));
                     }
@@ -618,7 +637,7 @@ pub proof fn lemma_xstep(d: Deps, n: int, w: World, st: Step, w2: World)
                     }
                     assert(w.peers[i].shared_heads.subset_of(s2));
                     assert forall|m2: Msg| #[trigger] w2.net[i].contains(m2) implies
-                        m2.changes.subset_of(w2.peers[i].doc) && bounded(m2.changes, n)
+                        m2.changes.subset_of(w2.peers[i].doc.union(w2.peers[1 - i].doc)) && bounded(m2.changes, n)
                         && (forall|k: int| 0 <= k < m2.have.len() ==> #[trigger] m2.have[k].last_sync.subset_of(w2.peers[1 - i].doc)) by {
                         assert(w.net[i].contains(m2));
                         if keep { assert(w2.net[i] == w.net[i]); } else { assert(w2.net[i] == w.net[i].remove(m)); }
@@ -747,8 +766,8 @@ pub proof fn lemma_rel_step(d: Deps, n: int, w: World, st: Step, w2: World)
             let p2 = recv(d, n, p, m, s2);
             let pool = p.queue.union(m.changes);
             assert(w.net[q].contains(m));
-            assert(pool.subset_of(w.peers[q].doc)) by {
-                assert forall|x: int| pool.contains(x) implies w.peers[q].doc.contains(x) by {
+            assert(pool.subset_of(w.peers[q].doc.union(p.doc))) by {
+                assert forall|x: int| pool.contains(x) implies w.peers[q].doc.union(p.doc).contains(x) by {
                     if p.queue.contains(x) { assert(p.queue.subset_of(w.peers[q].doc)); }
                 }
             }
@@ -974,10 +993,10 @@ proof fn lemma_gen_ns(d: Deps, n: int, p: Peer, bloom: ISet<int>, fake: bool)
         ({ let m = gen(d, n, p, bloom, fake).1.unwrap();
            m.heads == (if p.needs_reset && fake { ISet::<int>::empty() } else { heads(d, p.doc) })
            && m.need == missing(d, n, p.doc, p.queue, opt_set(p.their_heads))
-           && m.changes == send_set(d, n, p) }),
+           && send_set(d, n, p).subset_of(m.changes) }),
         gen(d, n, p, bloom, fake).0.needs_reset == false,
         gen(d, n, p, bloom, fake).0.their_heads == p.their_heads,
-{}
+{ lemma_sends(d, n, p, bloom); }
 
 // ---- walk / missing
 proof fn lemma_walk_notin(d: Deps, s: ISet<int>, q: ISet<int>, st: ISet<int>, k: nat, x: int)
@@ -1072,7 +1091,7 @@ pub proof fn lemma_msg_of(d: Deps, n: int, w: World, rp: RP, c: int)
            let fo = fin(d, n, w, rp, 1 - c);
            m.heads == (if pc.needs_reset && flag(rp, c) { ISet::<int>::empty() } else { heads(d, pc.doc) })
            && m.need == missing(d, n, pc.doc, pc.queue, opt_set(pc.their_heads))
-           && m.changes == send_set(d, n, tmo(pc))
+           && send_set(d, n, tmo(pc)).subset_of(m.changes)
            && fo.their_heads == Some(m.heads) && fo.their_need == Some(m.need) && fo.their_have == Some(m.have)
            && (forall|x: int| m.changes.contains(x) ==> fo.doc.contains(x) || fo.queue.contains(x)) }),
         fin(d, n, w, rp, c).needs_reset == false,
@@ -1349,7 +1368,7 @@ pub proof fn lemma_round_exists(d: Deps, n: int, w: World)
             let p = w.peers[1];
             assert(bounded(p.queue.union(m.changes), n)) by {
                 assert forall|x: int| p.queue.union(m.changes).contains(x) implies 0 <= x && x < n by {
-                    if !p.queue.contains(x) { assert(m.changes.subset_of(w.peers[0].doc)); assert(w.peers[0].doc.contains(x)); }
+                    if !p.queue.contains(x) { assert(m.changes.subset_of(w.peers[0].doc.union(w.peers[0].queue))); assert(w.peers[0].doc.contains(x) || w.peers[0].queue.contains(x)); }
                 }
             }
             if m.changes == e {
@@ -1375,7 +1394,7 @@ pub proof fn lemma_round_exists(d: Deps, n: int, w: World)
             assert(w5.peers[0] == w4.peers[0]);
             assert(bounded(p.queue.union(m.changes), n)) by {
                 assert forall|x: int| p.queue.union(m.changes).contains(x) implies 0 <= x && x < n by {
-                    if !p.queue.contains(x) { assert(m.changes.subset_of(w.peers[1].doc)); assert(w.peers[1].doc.contains(x)); }
+                    if !p.queue.contains(x) { assert(m.changes.subset_of(w.peers[1].doc.union(w.peers[1].queue))); assert(w.peers[1].doc.contains(x) || w.peers[1].queue.contains(x)); }
                 }
             }
             if m.changes == e {
