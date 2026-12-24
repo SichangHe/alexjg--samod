@@ -3435,7 +3435,8 @@ pub proof fn theorem_samod_drop_no_liveness()
 // Theorem, in words: once the last local edit is made, only a bounded number of messages can still be delivered; when no
 // message is left, the two documents are equal.
 // A run starts at a new connection (`start`: a first one, or a reconnect after anything), with both peers sending first or
-// one answering the other (`first`). Limits: `total` counts messages on their way; no message may be dropped (part 17 shows
+// one answering the other's first messages all at once (`first`, `solo`). If neither peer ever speaks, there is no run.
+// Limits: `total` counts messages on their way; no message may be dropped (part 17 shows
 // a stall otherwise), and the sync state is not reset in the middle of a connection (a repeated request, or a permission change).
 // Small cases, all orders and Bloom filters, without Verus: python3 longest.py < explore.py
 //
@@ -4001,32 +4002,112 @@ proof fn lemma_start(d: Deps, n: int, fw: FW, ba: ISet<int>, bb: ISet<int>)
     assert(f2.q[0].last() == r0.1.unwrap() && f2.q[1].last() == r1.1.unwrap());
     assert forall|i: int| 0 <= i < 2 implies !(#[trigger] f2.peers[i]).needs_reset && quiet(d, n, f2.peers[i]) && jinv(d, f2, i) by {}
 }
-// the other way a connection begins: only `a` speaks at first; the other peer stays silent until a's message arrives, then replies
+// the other way a connection begins: `a` speaks first, and may edit and send again k times while the other peer is silent
+// (it has nothing to say yet, or its permission check is still running). The other peer then takes all messages that have
+// arrived, one after the other, and gives a single answer.
 pub open spec fn gia(d: Deps, n: int, fw: FW, a: int, ba: ISet<int>) -> FW { sapply(d, n, fw, SStep::Gen { who: a, bloom: ba, fake: false }) }
-pub open spec fn lone_ok(d: Deps, n: int, fw: FW, a: int, ba: ISet<int>, s2: ISet<int>, bb: ISet<int>) -> bool {
-    (a == 0 || a == 1) && sguard(d, n, fw, SStep::Gen { who: a, bloom: ba, fake: false }) && msok(d, n, gia(d, n, fw, a, ba), 1 - a, s2, bb)
+pub open spec fn gia_ok(d: Deps, n: int, fw: FW, a: int, ba: ISet<int>) -> bool { sguard(d, n, fw, SStep::Gen { who: a, bloom: ba, fake: false }) }
+pub open spec fn solo(d: Deps, n: int, fw: FW, a: int, k: nat) -> bool decreases k {
+    if k == 0 {
+        exists|fw0: FW, ba: ISet<int>| (a == 0 || a == 1) && start(d, n, fw0) && #[trigger] gia_ok(d, n, fw0, a, ba) && fw == gia(d, n, fw0, a, ba)
+    } else {
+        exists|f1: FW| solo(d, n, f1, a, (k - 1) as nat) && #[trigger] solo_edit(d, n, f1, a, fw)
+    }
 }
-pub open spec fn lone(d: Deps, n: int, fw: FW, a: int, ba: ISet<int>, s2: ISet<int>, bb: ISet<int>) -> FW { ms(d, n, gia(d, n, fw, a, ba), 1 - a, s2, bb) }
-proof fn lemma_lone(d: Deps, n: int, fw: FW, a: int, ba: ISet<int>, s2: ISet<int>, bb: ISet<int>)
-    requires wf(d, n), start(d, n, fw), lone_ok(d, n, fw, a, ba, s2, bb),
-    ensures vinv(d, n, lone(d, n, fw, a, ba, s2, bb)), total(lone(d, n, fw, a, ba, s2, bb)) <= 2,
+pub open spec fn solo_edit(d: Deps, n: int, f1: FW, a: int, fw: FW) -> bool {
+    exists|cs: Seq<int>, bloom: ISet<int>| #[trigger] edok(d, n, f1, a, cs, bloom) && fw == ed(d, n, f1, a, cs, bloom)
+}
+// who receives ss.len() messages without answering
+pub open spec fn rcvs(d: Deps, n: int, fw: FW, who: int, ss: Seq<ISet<int>>) -> FW decreases ss.len() {
+    if ss.len() == 0 { fw } else { ms1(d, n, rcvs(d, n, fw, who, ss.drop_last()), who, ss.last()) }
+}
+pub open spec fn rcvsok(d: Deps, n: int, fw: FW, who: int, ss: Seq<ISet<int>>) -> bool decreases ss.len() {
+    ss.len() == 0 || (rcvsok(d, n, fw, who, ss.drop_last()) && sguard(d, n, rcvs(d, n, fw, who, ss.drop_last()), SStep::Recv { who, s2: ss.last() }))
+}
+pub open spec fn lone_ok(d: Deps, n: int, fw: FW, a: int, ss: Seq<ISet<int>>, bb: ISet<int>) -> bool {
+    ss.len() == fw.q[a].len() && rcvsok(d, n, fw, 1 - a, ss) && sguard(d, n, rcvs(d, n, fw, 1 - a, ss), SStep::Gen { who: 1 - a, bloom: bb, fake: false })
+}
+pub open spec fn lone(d: Deps, n: int, fw: FW, a: int, ss: Seq<ISet<int>>, bb: ISet<int>) -> FW {
+    sapply(d, n, rcvs(d, n, fw, 1 - a, ss), SStep::Gen { who: 1 - a, bloom: bb, fake: false })
+}
+// a has spoken, b = 1 - a has not
+pub open spec fn soloinv(d: Deps, n: int, fw: FW, a: int) -> bool {
+    let pa = fw.peers[a]; let pb = fw.peers[1 - a];
+    cinv(d, n, fw) && fw.q[a].len() > 0 && fw.q[1 - a].len() == 0
+    && fw.q[a].last().heads == heads(d, pa.doc) && jneed(d, n, fw, a) && pa.in_flight && !pa.needs_reset && quiet(d, n, pa)
+    && !pb.needs_reset && !pb.in_flight && !pb.have_responded
+}
+proof fn lemma_solo(d: Deps, n: int, fw: FW, a: int, k: nat)
+    requires wf(d, n), solo(d, n, fw, a, k), ensures soloinv(d, n, fw, a), a == 0 || a == 1, decreases k,
 {
     let b = 1 - a;
-    let f1 = gia(d, n, fw, a, ba); let f2 = ms1(d, n, f1, b, s2); let f3 = lone(d, n, fw, a, ba, s2, bb);
-    assert(cinv(d, n, fw));
-    let pa = fw.peers[a]; let pb = fw.peers[b];
-    assert(!pa.needs_reset && !pb.needs_reset && !pa.in_flight);
-    lemma_cgen(d, n, fw, a, ba);
-    lemma_gen_quiet(d, n, pa, ba);
-    let ra = gen(d, n, pa, ba, false);
-    assert(ra.1 is Some);
-    let m = ra.1.unwrap();
-    assert(f1.peers[a] == ra.0 && f1.peers[b] == pb && f1.q[b] == fw.q[b]);
-    assert(f1.q[a] == fw.q[a].push(m) && f1.q[a].len() == 1 && f1.q[a][0] == m);
-    lemma_crecv(d, n, f1, b, s2);
-    let p2 = recv(d, n, pb, m, s2);
-    assert(f2.peers[b] == p2 && f2.peers[a] == f1.peers[a] && f2.q[a].len() == 0 && f2.q[b] == f1.q[b]);
-    assert(p2.their_heads == Some(heads(d, pa.doc)) && !p2.in_flight && !p2.needs_reset);
+    if k == 0 {
+        let (fw0, ba) = choose|fw0: FW, ba: ISet<int>| (a == 0 || a == 1) && start(d, n, fw0) && #[trigger] gia_ok(d, n, fw0, a, ba) && fw == gia(d, n, fw0, a, ba);
+        assert(cinv(d, n, fw0));
+        let pa = fw0.peers[a]; let pb = fw0.peers[b];
+        assert(!pa.needs_reset && !pb.needs_reset && !pa.in_flight);
+        lemma_cgen(d, n, fw0, a, ba);
+        lemma_gen_quiet(d, n, pa, ba);
+        let ra = gen(d, n, pa, ba, false);
+        assert(ra.1 is Some);
+        assert(fw.peers[a] == ra.0 && fw.peers[b] == pb && fw.q[b] == fw0.q[b]);
+        assert(fw.q[a] == fw0.q[a].push(ra.1.unwrap()));
+        assert(fw.q[a].last() == ra.1.unwrap());
+    } else {
+        reveal_with_fuel(solo, 2);
+        let f0 = choose|f1: FW| solo(d, n, f1, a, (k - 1) as nat) && #[trigger] solo_edit(d, n, f1, a, fw);
+        lemma_solo(d, n, f0, a, (k - 1) as nat);
+        let (cs, bloom) = choose|cs: Seq<int>, bloom: ISet<int>| #[trigger] edok(d, n, f0, a, cs, bloom) && fw == ed(d, n, f0, a, cs, bloom);
+        let f1 = eds(d, n, f0, a, cs);
+        lemma_eds(d, n, f0, a, cs);
+        let p = f0.peers[a]; let p1 = f1.peers[a];
+        assert(peer_inv(d, n, abs_w(f0), a) && peer_inv(d, n, abs_w(f1), a));
+        assert(abs_w(f0).peers[a] == p && abs_w(f1).peers[a] == p1);
+        lemma_heads_ne(d, n, p.doc, p1.doc);
+        assert(p1.last_sent_heads != heads(d, p1.doc));
+        lemma_cgen(d, n, f1, a, bloom);
+        lemma_gen_quiet(d, n, p1, bloom);
+        let r = gen(d, n, p1, bloom, false);
+        assert(r.1 is Some);
+        assert(fw.peers[a] == r.0 && fw.peers[b] == f0.peers[b] && fw.q[b] == f0.q[b]);
+        assert(fw.q[a] == f0.q[a].push(r.1.unwrap()));
+        assert(fw.q[a].last() == r.1.unwrap());
+    }
+}
+proof fn lemma_rcvs(d: Deps, n: int, fw: FW, who: int, ss: Seq<ISet<int>>)
+    requires wf(d, n), cinv(d, n, fw), rcvsok(d, n, fw, who, ss), who == 0 || who == 1, ss.len() <= fw.q[1 - who].len(),
+        !fw.peers[who].needs_reset, !fw.peers[who].in_flight, !fw.peers[who].have_responded,
+    ensures ({ let f1 = rcvs(d, n, fw, who, ss); let y = 1 - who;
+        &&& cinv(d, n, f1) && f1.peers[y] == fw.peers[y] && f1.q[who] == fw.q[who]
+        &&& f1.q[y] == fw.q[y].subrange(ss.len() as int, fw.q[y].len() as int)
+        &&& !f1.peers[who].needs_reset && !f1.peers[who].in_flight && !f1.peers[who].have_responded
+        &&& ss.len() > 0 ==> f1.peers[who].their_heads == Some(fw.q[y][ss.len() - 1].heads) }),
+    decreases ss.len(),
+{
+    let y = 1 - who; let k = ss.len() as int; let l = fw.q[y].len() as int;
+    if k == 0 { assert(fw.q[y].subrange(0, l) =~= fw.q[y]); } else {
+        let f0 = rcvs(d, n, fw, who, ss.drop_last()); let f1 = rcvs(d, n, fw, who, ss);
+        lemma_rcvs(d, n, fw, who, ss.drop_last());
+        lemma_crecv(d, n, f0, who, ss.last());
+        let m = f0.q[y][0];
+        assert(m == fw.q[y][k - 1]);
+        assert(f1.peers[who] == recv(d, n, f0.peers[who], m, ss.last()) && f1.peers[y] == f0.peers[y] && f1.q[who] == f0.q[who]);
+        assert(f1.q[y] == f0.q[y].subrange(1, f0.q[y].len() as int));
+        assert(f1.q[y] =~= fw.q[y].subrange(k, l));
+    }
+}
+proof fn lemma_lone(d: Deps, n: int, f1: FW, a: int, k: nat, ss: Seq<ISet<int>>, bb: ISet<int>)
+    requires wf(d, n), solo(d, n, f1, a, k), lone_ok(d, n, f1, a, ss, bb),
+    ensures vinv(d, n, lone(d, n, f1, a, ss, bb)), total(lone(d, n, f1, a, ss, bb)) <= 2,
+{
+    let b = 1 - a;
+    lemma_solo(d, n, f1, a, k);
+    let f2 = rcvs(d, n, f1, b, ss); let f3 = lone(d, n, f1, a, ss, bb);
+    lemma_rcvs(d, n, f1, b, ss);
+    let p2 = f2.peers[b];
+    assert(f1.q[a].last() == f1.q[a][ss.len() - 1]);
+    assert(p2.their_heads == Some(heads(d, f1.peers[a].doc)));
+    assert(f2.q[a].len() == 0 && f2.q[b].len() == 0);
     lemma_cgen(d, n, f2, b, bb);
     lemma_gen_quiet(d, n, p2, bb);
     let rb = gen(d, n, p2, bb, false);
@@ -4069,10 +4150,11 @@ pub open spec fn estep(d: Deps, n: int, fw: FW, fw2: FW) -> bool {
 pub open spec fn xstep(d: Deps, n: int, f1: FW, e1: nat, fw: FW, e: nat) -> bool {
     (e1 == e && dstep(d, n, f1, fw)) || (e1 + 1 == e && estep(d, n, f1, fw))
 }
-// the first states: both peers have sent their first message, or one has and the other has just answered it
+// the first states: both peers have sent their first message, or one has (perhaps several, after
+// edits) and the other has just answered them all at once
 pub open spec fn first(d: Deps, n: int, fw: FW) -> bool {
     (exists|fw0: FW, ba: ISet<int>, bb: ISet<int>| start(d, n, fw0) && #[trigger] ginit_ok(d, n, fw0, ba, bb) && fw == ginit(d, n, fw0, ba, bb))
-    || (exists|fw0: FW, a: int, ba: ISet<int>, s2: ISet<int>, bb: ISet<int>| start(d, n, fw0) && #[trigger] lone_ok(d, n, fw0, a, ba, s2, bb) && fw == lone(d, n, fw0, a, ba, s2, bb))
+    || (exists|f0: FW, a: int, k0: nat, ss: Seq<ISet<int>>, bb: ISet<int>| #[trigger] solo(d, n, f0, a, k0) && #[trigger] lone_ok(d, n, f0, a, ss, bb) && fw == lone(d, n, f0, a, ss, bb))
 }
 // states reachable from a fresh connection by deliveries and at most e local edits
 pub open spec fn xreach(d: Deps, n: int, fw: FW, e: nat, k: nat) -> bool decreases k {
@@ -4086,9 +4168,9 @@ pub proof fn lemma_xreach(d: Deps, n: int, fw: FW, e: nat, k: nat)
     requires wf(d, n), xreach(d, n, fw, e, k), ensures vinv(d, n, fw), total(fw) <= 2 + e, decreases k,
 {
     if k == 0 {
-        if exists|fw0: FW, a: int, ba: ISet<int>, s2: ISet<int>, bb: ISet<int>| start(d, n, fw0) && #[trigger] lone_ok(d, n, fw0, a, ba, s2, bb) && fw == lone(d, n, fw0, a, ba, s2, bb) {
-            let (fw0, a, ba, s2, bb) = choose|fw0: FW, a: int, ba: ISet<int>, s2: ISet<int>, bb: ISet<int>| start(d, n, fw0) && #[trigger] lone_ok(d, n, fw0, a, ba, s2, bb) && fw == lone(d, n, fw0, a, ba, s2, bb);
-            lemma_lone(d, n, fw0, a, ba, s2, bb);
+        if exists|f0: FW, a: int, k0: nat, ss: Seq<ISet<int>>, bb: ISet<int>| #[trigger] solo(d, n, f0, a, k0) && #[trigger] lone_ok(d, n, f0, a, ss, bb) && fw == lone(d, n, f0, a, ss, bb) {
+            let (f0, a, k0, ss, bb) = choose|f0: FW, a: int, k0: nat, ss: Seq<ISet<int>>, bb: ISet<int>| #[trigger] solo(d, n, f0, a, k0) && #[trigger] lone_ok(d, n, f0, a, ss, bb) && fw == lone(d, n, f0, a, ss, bb);
+            lemma_lone(d, n, f0, a, k0, ss, bb);
         } else {
             let (fw0, ba, bb) = choose|fw0: FW, ba: ISet<int>, bb: ISet<int>| start(d, n, fw0) && #[trigger] ginit_ok(d, n, fw0, ba, bb) && fw == ginit(d, n, fw0, ba, bb);
             lemma_start(d, n, fw0, ba, bb);
