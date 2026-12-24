@@ -17,9 +17,6 @@ pub open spec fn brun(d: Deps, n: int, p0: Peer, steps: Seq<BStep>) -> (Peer, Se
 pub open spec fn bok(d: Deps, n: int, p0: Peer, steps: Seq<BStep>) -> bool decreases steps.len() {
     if steps.len() == 0 { true } else { bok(d, n, p0, steps.drop_last()) && bguard(d, n, brun(d, n, p0, steps.drop_last()).0, steps.last()) }
 }
-pub open spec fn batch_conf(d: Deps, n: int, p0: Peer, p1: Peer, msgs: Seq<Msg>) -> bool {
-    exists|steps: Seq<BStep>| bok(d, n, p0, steps) && brun(d, n, p0, steps) == (p1, msgs)
-}
 pub proof fn lemma_bstep(d: Deps, n: int, p0: Peer, steps: Seq<BStep>, s: BStep)
     requires bok(d, n, p0, steps), bguard(d, n, brun(d, n, p0, steps).0, s),
     ensures bok(d, n, p0, steps.push(s)), brun(d, n, p0, steps.push(s)) == bstep(d, n, brun(d, n, p0, steps), s),

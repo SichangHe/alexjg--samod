@@ -72,26 +72,28 @@
 === generate_sync_messages
 --- original
 +++ code.rs
-@@ -2,4 +2,5 @@
+@@ -2,4 +2,7 @@
 -let mut messages = Vec::new();
 -loop {
 -let start = Instant::now();
 -let Some(msg) = doc.generate_sync_message(&mut self.sync_state) else {
 +let mut messages: Vec<Message> = Vec::new();
 +loop
++invariant_except_break t.len() == 0 ==> self.sync_state == s0,
++t.len() > 0 ==> more(*doc, t.last().r) && corrected(t.last().s1, t.last().r, self.sync_state),
 +{
 +let r = doc.generate_sync_message(&mut self.sync_state);
 +let msg = match r { Some(m) => m, None => {
-@@ -7,3 +8,2 @@
+@@ -7,3 +10,2 @@
 -};
 -let duration = start.elapsed();
 -let follow_up = msg.heads != heads;
 +} };
 +let follow_up = !vec_eq(&msg.heads, &heads);
-@@ -11 +11 @@
+@@ -11 +13 @@
 -self.sync_state.last_sent_heads.clone_from(&msg.heads);
 +self.sync_state.last_sent_heads = msg.heads.clone();
-@@ -13,5 +13 @@
+@@ -13,5 +15 @@
 -self.state.last_sent = Some(now);
 -self.state.last_sent_heads = Some(msg.heads.clone());
 -self.state.shared_heads = Some(self.sync_state.shared_heads.clone());

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Check the joined proof: the real Automerge sync code, samod's use of it, and the session theorems, in one crate.
 # usage: join.sh [AUTOMERGE_VERUS_DIR]     (default: the Automerge fork next to this one, branch vl-join)
-# Needs Verus (checked with 0.2026.12.11, Rust 1.100.1) as `verus` or in $VERUS; about 5 minutes and 3 GB of memory.
+# Needs Verus (checked with 0.2026.12.06.d8ac11a, Rust 1.100.1) as `verus` or in $VERUS; about 5 minutes and 3 GB of memory.
 set -e
 here=$(cd "$(dirname "$0")" && pwd); am=${1:-$here/../../automerge--automerge/verus}
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT

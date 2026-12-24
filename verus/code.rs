@@ -185,10 +185,25 @@ pub open spec fn batch(a: Automerge, s0: State, s1: State, ms: Seq<Message>, k: 
         exists|s: State, ms0: Seq<Message>, r: Option<Message>| batch(a, s0, s, ms0, (k - 1) as nat) && #[trigger] one_call(a, s, ms0, r, s1, ms)
     }
 }
+// `batch` alone would also allow a program that never sends (k = 0) or stops too early. So generate_sync_messages must also show the list
+// `t` of ALL its calls: at least one; it goes on exactly after a message that does not state the real newest changes (`more`), and then
+// first corrects last_sent_heads to what that message said; and it returns every message that it got.
+pub struct Call { pub s0: State, pub s1: State, pub r: Option<Message> }
+pub open spec fn more(a: Automerge, r: Option<Message>) -> bool { match r { Some(m) => vset(m.heads@) != M::heads(gdeps(), a_doc(a)), None => false } }
+pub open spec fn corrected(s1: State, r: Option<Message>, s2: State) -> bool { patch_call(s1, s2) && match r { Some(m) => s2.last_sent_heads@ == m.heads@, None => false } }
+pub open spec fn call_at(a: Automerge, t: Seq<Call>, i: int) -> bool {
+    gen_call(a, t[i].s0, t[i].s1, t[i].r) && (i > 0 ==> more(a, t[i - 1].r) && corrected(t[i - 1].s1, t[i - 1].r, t[i].s0))
+}
+pub open spec fn results(t: Seq<Call>) -> Seq<Message> decreases t.len() {
+    if t.len() == 0 { Seq::empty() } else { match t.last().r { Some(m) => results(t.drop_last()).push(m), None => results(t.drop_last()) } }
+}
+pub open spec fn calls(a: Automerge, s0: State, s1: State, ms: Seq<Message>, t: Seq<Call>) -> bool {
+    t.len() > 0 && t[0].s0 == s0 && t.last().s1 == s1 && !more(a, t.last().r) && ms == results(t) && forall|i: int| 0 <= i < t.len() ==> #[trigger] call_at(a, t, i)
+}
 // a second round of the loop is only needed after the fallback reset, which clears needs_reset
 proof fn lemma_followup(a: Automerge, s0: State, s1: State, m: Message, heads: Seq<ChangeHash>)
     requires gen_call(a, s0, s1, Some(m)), a_wf(a), m.heads@ != heads, sorted_strict(heads), vset(heads) == M::heads(gdeps(), a_doc(a)),
-    ensures s0.needs_reset, !s1.needs_reset,
+    ensures s0.needs_reset, !s1.needs_reset, more(a, Some(m)),
 {
     lemma_gen_join(a, s0, s1, Some(m));
     let p = abs_peer(a, s0);
@@ -240,23 +255,35 @@ impl PDC {
     pub fn generate_sync_messages(&mut self, doc: &Automerge) -> (messages: Vec<Message>)
         requires a_wf(*doc), gen_fits(*doc), st_ok(old(self).sync_state, *doc),
         ensures st_ok(final(self).sync_state, *doc), exists|k: nat| batch(*doc, old(self).sync_state, final(self).sync_state, messages@, k),
+            exists|t: Seq<Call>| #[trigger] calls(*doc, old(self).sync_state, final(self).sync_state, messages@, t),
     {
         let heads = doc.get_heads();
         let mut messages: Vec<Message> = Vec::new();
         let ghost s0 = self.sync_state;
         let ghost mut k: nat = 0;
+        let ghost mut t: Seq<Call> = Seq::empty();
         assert(messages@ =~= Seq::<Message>::empty());
         loop
+            invariant_except_break t.len() == 0 ==> self.sync_state == s0,
+                t.len() > 0 ==> more(*doc, t.last().r) && corrected(t.last().s1, t.last().r, self.sync_state),
             invariant a_wf(*doc), gen_fits(*doc), st_ok(self.sync_state, *doc), batch(*doc, s0, self.sync_state, messages@, k),
                 sorted_strict(heads@), vset(heads@) == M::heads(gdeps(), a_doc(*doc)),
-            ensures st_ok(self.sync_state, *doc), batch(*doc, s0, self.sync_state, messages@, k),
+                messages@ == results(t), forall|i: int| 0 <= i < t.len() ==> #[trigger] call_at(*doc, t, i),
+                t.len() > 0 ==> t[0].s0 == s0,
+            ensures st_ok(self.sync_state, *doc), batch(*doc, s0, self.sync_state, messages@, k), calls(*doc, s0, self.sync_state, messages@, t),
             decreases (if self.sync_state.needs_reset { 1nat } else { 0nat }),
         {
             let ghost before = self.sync_state; let ghost ms0 = messages@;
             let r = doc.generate_sync_message(&mut self.sync_state);
             let ghost mid = self.sync_state;
             assert(gen_call(*doc, before, mid, r));
-            proof { lemma_gen_join(*doc, before, mid, r); }
+            proof {
+                lemma_gen_join(*doc, before, mid, r);
+                let t0 = t; let c = Call { s0: before, s1: mid, r };
+                t = t0.push(c);
+                assert(t.drop_last() =~= t0);
+                assert forall|i: int| 0 <= i < t.len() implies #[trigger] call_at(*doc, t, i) by { if i < t0.len() { assert(call_at(*doc, t0, i)); } }
+            }
             let msg = match r { Some(m) => m, None => {
                 proof { lemma_batch_one(*doc, s0, before, ms0, r, mid, ms0, k); k = k + 1; }
                 break;
@@ -287,7 +314,8 @@ impl PDC {
     pub fn timeout_tick(&mut self, doc: &Automerge) -> (messages: Vec<Message>)
         requires a_wf(*doc), gen_fits(*doc), st_ok(old(self).sync_state, *doc),
         ensures st_ok(final(self).sync_state, *doc),
-            exists|s: State, k: nat| timeout_call(old(self).sync_state, s) && #[trigger] batch(*doc, s, final(self).sync_state, messages@, k),
+            exists|s: State, k: nat, t: Seq<Call>| timeout_call(old(self).sync_state, s) && #[trigger] batch(*doc, s, final(self).sync_state, messages@, k)
+                && #[trigger] calls(*doc, s, final(self).sync_state, messages@, t),
     {
         self.on_sync_timeout();
         self.generate_sync_messages(doc)
@@ -634,6 +662,59 @@ pub proof fn lemma_batch(c: Conf, j: nat, who: int, s1: State, ms: Seq<Message>,
         assert(creach(c2, j + k));
     }
 }
+// The code does what the liveness theorems below assume. (1) After the timer (`timeout_tick`) come a step Timeout and then at once a step
+// Gen, whose message, if there is one, is the first that is sent.
+pub proof fn lemma_tick_sends(c: Conf, who: int, s: State, s1: State, ms: Seq<Message>, t: Seq<Call>) -> (cs: (Conf, Conf))
+    requires conf_ok(c), side(who), timeout_call(c.s[who], s), calls(c.a[who], s, s1, ms, t),
+    ensures cstep(c, CStep::Timeout { who }, cs.0), cstep(cs.0, CStep::Gen { who }, cs.1),
+        cs.1 == (Conf { a: c.a, s: c.s.update(who, t[0].s1), q: match t[0].r { Some(m) => c.q.update(who, c.q[who].push(m)), None => c.q } }),
+        match t[0].r { Some(m) => ms.len() > 0 && ms[0] == m, None => ms.len() == 0 },
+{
+    let c1 = Conf { a: c.a, s: c.s.update(who, s), q: c.q };
+    let c2 = Conf { a: c.a, s: c.s.update(who, t[0].s1), q: match t[0].r { Some(m) => c.q.update(who, c.q[who].push(m)), None => c.q } };
+    assert(call_at(c.a[who], t, 0));
+    assert(c1.s.update(who, t[0].s1) =~= c2.s);
+    assert(gen_step(c1, who, t[0].s1, t[0].r, c2));
+    lemma_gen_cstep(c1, who, t[0].s1, t[0].r, c2);
+    if t[0].r is Some { lemma_first_result(t); }
+    if t[0].r is None { if t.len() > 1 { assert(call_at(c.a[who], t, 1)); } assert(results(t.drop_last()) =~= Seq::<Message>::empty()); }
+    (c1, c2)
+}
+proof fn lemma_first_result(t: Seq<Call>)
+    requires t.len() > 0, t[0].r is Some, ensures results(t).len() > 0, results(t)[0] == t[0].r->0,
+    decreases t.len(),
+{
+    if t.len() > 1 {
+        assert(t.drop_last()[0] == t[0]); lemma_first_result(t.drop_last());
+    } else {
+        assert(t.last() == t[0]); assert(results(t.drop_last()) =~= Seq::<Message>::empty());
+    }
+}
+// (2) After a message has arrived, generate_sync_messages is exactly one step Gen (when no reset is due), as `deliver_by` assumes.
+pub proof fn lemma_reply_sends(c: Conf, who: int, s1: State, ms: Seq<Message>, t: Seq<Call>)
+    requires conf_ok(c), side(who), !c.s[who].needs_reset, calls(c.a[who], c.s[who], s1, ms, t),
+    ensures cstep(c, CStep::Gen { who }, Conf { a: c.a, s: c.s.update(who, s1), q: c.q.update(who, c.q[who] + ms) }), ms.len() <= 1,
+{
+    let a = c.a[who];
+    assert(call_at(a, t, 0)); assert(side_ok(c, who));
+    lemma_gen_join(a, c.s[who], t[0].s1, t[0].r);
+    if t.len() > 1 {
+        assert(call_at(a, t, 1));
+        reveal(S::reset_msg);
+        let p = abs_peer(a, c.s[who]); let r = t[0].r;
+        let (bloom, fake) = choose|bloom: ISet<int>, fake: bool| (abs_peer(a, t[0].s1), omsg(r)) == #[trigger] S::gen(gdeps(), N(), p, bloom, fake);
+        assert(false);
+    }
+    assert(t.last() == t[0]); assert(t.drop_last().len() == 0); assert(results(t.drop_last()) =~= Seq::<Message>::empty());
+    assert(results(t) == ms);
+    let c2 = Conf { a: c.a, s: c.s.update(who, s1), q: c.q.update(who, c.q[who] + ms) };
+    match t[0].r {
+        Some(m) => { assert(ms =~= seq![m]); assert(c.q[who] + ms =~= c.q[who].push(m)); }
+        None => { assert(ms =~= Seq::<Message>::empty()); assert(c.q[who] + ms =~= c.q[who]); assert(c.q.update(who, c.q[who]) =~= c.q); }
+    }
+    assert(gen_step(c, who, s1, t[0].r, c2));
+    lemma_gen_cstep(c, who, s1, t[0].r, c2);
+}
 // SAFETY. After any steps from the start of a connection: if both sides are in the state in which generate_sync_message says "in
 // sync" and stays silent, then the two documents hold the same changes.
 pub proof fn theorem_code_samod_safety(c: Conf, k: nat)
@@ -658,7 +739,8 @@ pub open spec fn lift(r: CRun) -> T::Run {
 // samod's own conditions for that call are not in this file and were only read (ready.rs, request.rs, PeerDocConnection::can_send):
 // - a side that has the document, does not announce it and has heard nothing stays silent;
 // - a side that asks for the document sends its request once. Request::on_sync_timeout makes it ask again after a timeout, so that
-//   the silent side above hears something in the end (test: samod/tests/silent_side.rs). `ctimer` is assumed from then on.
+//   the silent side above hears something in the end. `ctimer` is assumed from then on.
+// This is not proved, but tested with every order of events in small cases: samod-core/src/actors/small_cases.rs.
 pub open spec fn cfires(r: CRun, k: nat, i: int) -> bool { (r.st)(k) == (CStep::Timeout { who: i }) && (r.st)(k + 1) == (CStep::Gen { who: i }) }
 pub open spec fn cfires_after(r: CRun, i: int, m: nat) -> bool { exists|k: nat| k >= m && #[trigger] cfires(r, k, i) }
 pub open spec fn ctimer(r: CRun, i: int) -> bool { forall|m: nat| #[trigger] cfires_after(r, i, m) }
