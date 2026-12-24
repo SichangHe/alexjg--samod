@@ -64,6 +64,7 @@ proof fn lemma_gen_out(d: Deps, n: int, p: Peer, bloom: ISet<int>)
 {
     let r = gen(d, n, p, bloom, false);
     lemma_sends(d, n, p, bloom);
+    lemma_unmark(bloom);
     if r.1 is Some {
         let m = r.1.unwrap();
         assert forall|x: int| #[trigger] m.need.contains(x) implies !p.doc.contains(x) by {

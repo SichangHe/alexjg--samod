@@ -24,11 +24,14 @@ pub proof fn lemma_bstep(d: Deps, n: int, p0: Peer, steps: Seq<BStep>, s: BStep)
     requires bok(d, n, p0, steps), bguard(d, n, brun(d, n, p0, steps).0, s),
     ensures bok(d, n, p0, steps.push(s)), brun(d, n, p0, steps.push(s)) == bstep(d, n, brun(d, n, p0, steps), s),
 { assert(steps.push(s).drop_last() =~= steps); assert(steps.push(s).last() == s); }
-pub open spec fn recv_conf(d: Deps, n: int, p0: Peer, doc0: ADoc, m: Msg, p1: Peer, doc1: ADoc, ok: bool) -> bool {
-    if ok { exists|s2: ISet<int>| doc1.dset() == s2 && drain_ok(d, doc0.dset(), doc0.queue().union(m.changes), s2)
-                && bounded(doc0.queue().union(m.changes), n) && (m.changes == ISet::<int>::empty() ==> s2 == doc0.dset())
-                && p1 == recv(d, n, p0, m, s2) }
-    else { doc1.dset() == doc0.dset() && doc1.queue() == doc0.queue()
-                && (p1 == Peer { in_flight: false, sent_hashes: ISet::empty(), ..p0 } || p1 == Peer { in_flight: false, ..p0 }) }
+// What a call of receive_sync_message does. Ok: the model's `recv`; if the message carries the flag SYNC_RESET, the receiver first
+// forgets what it sent (`tmo`; recv clears in_flight anyway). Err: the documents' applied changes stay, waiting changes may be
+// lost, in_flight is cleared, and sent_hashes is cleared if the message carries SYNC_RESET.
+pub open spec fn recv_conf(d: Deps, n: int, p0: Peer, m: Msg, p1: Peer, ok: bool) -> bool {
+    if ok { drain_ok(d, p0.doc, p0.queue.union(m.changes), p1.doc)
+                && bounded(p0.queue.union(m.changes), n) && (m.changes == ISet::<int>::empty() ==> p1.doc == p0.doc)
+                && (p1 == recv(d, n, p0, m, p1.doc) || p1 == recv(d, n, tmo(p0), m, p1.doc)) }
+    else { p1.queue.subset_of(p0.queue)
+                && (p1 == Peer { in_flight: false, sent_hashes: ISet::empty(), queue: p1.queue, ..p0 } || p1 == Peer { in_flight: false, queue: p1.queue, ..p0 }) }
 }
 }

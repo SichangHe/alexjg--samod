@@ -26,7 +26,7 @@ pub mod own_timers {
 use super::*;
 verus! {
 pub struct Run { pub f: spec_fn(nat) -> FW, pub s: spec_fn(nat) -> SStep }
-pub open spec fn allowed(st: SStep) -> bool { !(st is Edit) && !(st is Fresh) && !(st is Reconnect) }
+pub open spec fn allowed(st: SStep) -> bool { !(st is Edit) && !(st is Fresh) && !(st is Reconnect) && !(st is Forget) }
 pub open spec fn rstep(d: Deps, n: int, r: Run, k: nat) -> bool { snext(d, n, (r.f)(k), (r.s)(k), (r.f)(k + 1)) && allowed((r.s)(k)) }
 pub open spec fn is_run(d: Deps, n: int, r: Run) -> bool { forall|k: nat| #[trigger] rstep(d, n, r, k) }
 

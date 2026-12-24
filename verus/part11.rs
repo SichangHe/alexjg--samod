@@ -15,7 +15,7 @@ pub open spec fn abs_w(fw: FW) -> World { World { peers: fw.peers, net: Seq::new
 // sync::State::new() / new_read_only() / set_read_only(true);set_read_only(false) (nr = needs_reset)
 pub open spec fn fresh(p: Peer, nr: bool) -> Peer {
     Peer { shared_heads: ISet::empty(), last_sent_heads: ISet::empty(), their_heads: None,
-           their_have: Some(Seq::empty()), their_need: None, sent_hashes: ISet::empty(),
+           their_have: None, their_need: None, sent_hashes: ISet::empty(),
            in_flight: false, have_responded: false, needs_reset: nr, ..p }
 }
 pub enum SStep {
@@ -25,6 +25,7 @@ pub enum SStep {
     Recv { who: int, s2: ISet<int> },      // oldest message of the other direction
     DropRecv { who: int, touch: bool, clear: bool }, // oldest message discarded; touch: automerge returned Err, which sets in_flight=false (and maybe clears sent_hashes)
     Fresh { who: int, nr: bool },          // one side re-creates its State
+    Forget { who: int, kept: ISet<int> },  // a failing receive may also drop changes that were waiting for their dependencies (Automerge, duplicate number)
     Reconnect,                             // both Sync states re-created, both directions emptied
     Timeout { who: int },                  // State::on_timeout (opt-in with_sync_timeout)
 }
@@ -37,6 +38,7 @@ pub open spec fn sguard(d: Deps, n: int, fw: FW, st: SStep) -> bool {
             && guard(d, n, abs_w(fw), Step::Recv { who, m: fw.q[1 - who][0], s2, keep: true }),
         SStep::DropRecv { who, touch, clear } => (who == 0 || who == 1) && fw.q.len() == 2 && fw.q[1 - who].len() > 0,
         SStep::Fresh { who, nr } => who == 0 || who == 1,
+        SStep::Forget { who, kept } => (who == 0 || who == 1) && kept.subset_of(fw.peers[who].queue),
         SStep::Reconnect => true,
         SStep::Timeout { who } => who == 0 || who == 1,
     }
@@ -58,6 +60,7 @@ pub open spec fn sapply(d: Deps, n: int, fw: FW, st: SStep) -> FW {
         SStep::DropRecv { who, touch, clear } => FW { peers: if touch { let p = fw.peers[who];
                 fw.peers.update(who, Peer { in_flight: false, sent_hashes: if clear { ISet::empty() } else { p.sent_hashes }, ..p }) } else { fw.peers }, q: fw.q.update(1 - who, fw.q[1 - who].subrange(1, fw.q[1 - who].len() as int)) },
         SStep::Fresh { who, nr } => FW { peers: fw.peers.update(who, fresh(fw.peers[who], nr)), q: fw.q },
+        SStep::Forget { who, kept } => FW { peers: fw.peers.update(who, Peer { queue: kept, ..fw.peers[who] }), q: fw.q },
         SStep::Reconnect => FW { peers: seq![fresh(fw.peers[0], false), fresh(fw.peers[1], false)], q: seq![Seq::<Msg>::empty(), Seq::<Msg>::empty()] },
         SStep::Timeout { who } => FW { peers: fw.peers.update(who, tmo(fw.peers[who])), q: fw.q },
     }
@@ -102,7 +105,7 @@ proof fn lemma_core(d: Deps, n: int, w: World, w2: World)
             #[trigger] w2.peers[i].doc == w.peers[i].doc && w2.peers[i].queue == w.peers[i].queue
             && (w2.peers[i].their_heads == w.peers[i].their_heads || w2.peers[i].their_heads == None::<ISet<int>>)
             && (w2.peers[i].shared_heads == w.peers[i].shared_heads || w2.peers[i].shared_heads == ISet::<int>::empty())
-            && (w2.peers[i].their_have == w.peers[i].their_have || w2.peers[i].their_have == Some(Seq::<Have>::empty()))
+            && (w2.peers[i].their_have == w.peers[i].their_have || w2.peers[i].their_have == None::<Seq<Have>>)
             && (forall|m: Msg| w2.net[i].contains(m) ==> w.net[i].contains(m))),
     ensures sinv(d, n, w2), rel(w, w2),
 {
@@ -115,9 +118,9 @@ proof fn lemma_core(d: Deps, n: int, w: World, w2: World)
         assert(p2.shared_heads.subset_of(w2.peers[1 - i].doc));
         match p2.their_have {
             Some(h) => {
-                if p2.their_have != Some(Seq::<Have>::empty()) { assert(p2.their_have == p.their_have); }
+                assert(p2.their_have == p.their_have);
             }
-            None => { assert(p2.their_have == p.their_have); }
+            None => { }
         }
     }
     assert(peer_inv(d, n, w2, 0) && peer_inv(d, n, w2, 1) && xinv_p(d, n, w2, 0) && xinv_p(d, n, w2, 1));
@@ -136,7 +139,7 @@ proof fn lemma_lift(d: Deps, n: int, fw: FW, ms: Step, fw2: FW)
 
 pub proof fn lemma_sstep(d: Deps, n: int, fw: FW, st: SStep, fw2: FW)
     requires wf(d, n), sinv(d, n, abs_w(fw)), snext(d, n, fw, st, fw2),
-    ensures sinv(d, n, abs_w(fw2)), !(st is Edit) ==> rel(abs_w(fw), abs_w(fw2)),
+    ensures sinv(d, n, abs_w(fw2)), !(st is Edit) && !(st is Forget) ==> rel(abs_w(fw), abs_w(fw2)),
 {
     let w = abs_w(fw);
     assert(fw.peers.len() == 2 && fw.q.len() == 2);
@@ -207,6 +210,17 @@ pub proof fn lemma_sstep(d: Deps, n: int, fw: FW, st: SStep, fw2: FW)
         }
         SStep::Fresh { who, nr } => {
             lemma_core(d, n, w, abs_w(fw2));
+        }
+        SStep::Forget { who, kept } => {
+            let w2 = abs_w(fw2);
+            assert(w2.net =~= w.net);
+            assert(w2.peers.len() == 2 && w2.net.len() == 2);
+            assert forall|i: int| 0 <= i < 2 implies peer_inv(d, n, w2, i) && xinv_p(d, n, w2, i) by {
+                assert(peer_inv(d, n, w, i) && xinv_p(d, n, w, i));
+                assert(w2.peers[i].doc == w.peers[i].doc && w2.peers[1 - i].doc == w.peers[1 - i].doc);
+                assert(w2.peers[i].queue.subset_of(w.peers[i].queue));
+                assert(w2.net[i] == w.net[i]);
+            }
         }
         SStep::Reconnect => {
             assert(abs_w(fw2).net.len() == 2);

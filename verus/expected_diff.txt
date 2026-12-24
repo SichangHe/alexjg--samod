@@ -1,0 +1,100 @@
+=== new
+--- original
++++ code.rs
+@@ -1 +1,6 @@
+-Default::default()
++let r = State {
++shared_heads: Vec::new(), last_sent_heads: Vec::new(), their_heads: None, their_need: None, their_have: None,
++sent_hashes: BTreeSet::new(), in_flight: false, have_responded: false, their_capabilities: None,
++read_only: false, peer_read_only: false, needs_reset: false,
++};
++r
+=== new_read_only
+--- original
++++ code.rs
+@@ -1 +1 @@
+-Self {
++let r = State {
+@@ -3,2 +3,3 @@
+-..Default::default()
+-}
++..State::new()
++};
++r
+=== set_read_only
+--- original
++++ code.rs
+@@ -6 +6 @@
+-*self = Self {
++*self = State {
+@@ -10 +10 @@
+-..Default::default()
++..State::new()
+=== reset_sync_state
+--- original
++++ code.rs
+@@ -1,2 +1,2 @@
+-self.sync_state = if self.can_write() {
+-sync::State::new()
++self.sync_state = if self.can_write {
++State::new()
+@@ -4 +4 @@
+-sync::State::new_read_only()
++State::new_read_only()
+=== prepare_request
+--- original
++++ code.rs
+@@ -1 +1 @@
+-if self.state.last_sent.is_some() || self.state.last_received.is_some() {
++if self.exchanged {
+@@ -4,4 +3,0 @@
+-self.state.shared_heads = Some(self.sync_state.shared_heads.clone());
+-self.state.their_heads = self.sync_state.their_heads.clone();
+-self.state.peer_read_only = self.sync_state.is_peer_read_only();
+-self.dirty = true;
+=== on_sync_timeout (identical)
+=== receive_sync_message
+--- original
++++ code.rs
+@@ -1,10 +1,2 @@
+-let start = Instant::now();
+-doc.receive_sync_message(&mut self.sync_state, msg)?;
+-let duration = start.elapsed();
+-self.dirty = true;
+-self.state.last_received = Some(now);
+-self.state.last_acked_heads = self.sync_state.their_heads.clone();
+-self.state.shared_heads = Some(self.sync_state.shared_heads.clone());
+-self.state.their_heads = self.sync_state.their_heads.clone();
+-self.state.peer_read_only = self.sync_state.is_peer_read_only();
+-Ok(duration)
++let r = doc.receive_sync_message(&mut self.sync_state, msg);
++r
+=== generate_sync_messages
+--- original
++++ code.rs
+@@ -2,4 +2,5 @@
+-let mut messages = Vec::new();
+-loop {
+-let start = Instant::now();
+-let Some(msg) = doc.generate_sync_message(&mut self.sync_state) else {
++let mut messages: Vec<Message> = Vec::new();
++loop
++{
++let r = doc.generate_sync_message(&mut self.sync_state);
++let msg = match r { Some(m) => m, None => {
+@@ -7,3 +8,2 @@
+-};
+-let duration = start.elapsed();
+-let follow_up = msg.heads != heads;
++} };
++let follow_up = !vec_eq(&msg.heads, &heads);
+@@ -11 +11 @@
+-self.sync_state.last_sent_heads.clone_from(&msg.heads);
++self.sync_state.last_sent_heads = msg.heads.clone();
+@@ -13,5 +13 @@
+-self.state.last_sent = Some(now);
+-self.state.last_sent_heads = Some(msg.heads.clone());
+-self.state.shared_heads = Some(self.sync_state.shared_heads.clone());
+-self.dirty = true;
+-messages.push((msg, duration));
++messages.push(msg);

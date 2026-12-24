@@ -1,50 +1,10 @@
 // =====================================================================================
 // Part 15 (oakam1_gaps/net): the opt-in with_sync_timeout path.
-//  (a) conformance: copies of State::on_timeout and PDC::on_sync_timeout (+ the actor's timeout step =
-//      on_sync_timeout then generate_sync_messages) are proved equal to the model's Timeout step followed by a Gen/Patch batch.
+//  (a) the actor's timeout step (on_sync_timeout, then generate_sync_messages) is the model's Timeout step followed by a Gen/Patch
+//      batch. The code itself is in code.rs.
 //  (b) liveness of the samod session with timeouts under fair loss, stated over FIFO session steps.
 // =====================================================================================
 verus! {
-impl ES {
-    // original: automerge/src/sync/state.rs  State::on_timeout   (fork patch, opt-in)
-    pub fn on_timeout(&mut self)
-        ensures
-            forall|doc: ISet<int>, queue: ISet<int>| abs(final(self).e, doc, queue) == tmo(abs(old(self).e, doc, queue)),
-            final(self).read_only == old(self).read_only,
-    {
-        self.e.sent_hashes.clear();
-        self.e.in_flight = false;
-        proof {
-            assert forall|doc: ISet<int>, queue: ISet<int>| abs(final(self).e, doc, queue) == tmo(abs(old(self).e, doc, queue)) by {
-                assert(vset(self.e.sent_hashes@) =~= ISet::<int>::empty());
-            }
-        }
-    }
-}
-impl PDC {
-    // original: peer_doc_connection.rs on_sync_timeout (fork commit ff3ff7c)
-    pub fn on_sync_timeout(&mut self)
-        ensures
-            forall|doc: ISet<int>, queue: ISet<int>| abs(final(self).sync_state.e, doc, queue) == tmo(abs(old(self).sync_state.e, doc, queue)),
-            final(self).sync_state.read_only == old(self).sync_state.read_only,
-            final(self).can_write == old(self).can_write, final(self).exchanged == old(self).exchanged,
-    {
-        self.sync_state.on_timeout();
-    }
-    // The actor's SyncTimeout handling for one connection (document_actor.rs ActorInput::SyncTimeout, then step() ->
-    // generate_sync_messages): on_sync_timeout, then the generate batch.
-    // CHANGE C10: the loop over connections is per connection; step()'s other work is not modelled.
-    pub fn timeout_tick(&mut self, doc: &ADoc) -> (messages: Vec<EMsg>)
-        requires !old(self).sync_state.read_only,
-        ensures !final(self).sync_state.read_only,
-            batch_conf(the_d(), the_n(), tmo(aps(old(self).sync_state, *doc)), aps(final(self).sync_state, *doc),
-                       Seq::new(messages@.len(), |i: int| messages@[i].view())),
-    {
-        self.on_sync_timeout();
-        proof { assert(aps(self.sync_state, *doc) == tmo(aps(old(self).sync_state, *doc))); }
-        self.generate_sync_messages(doc)
-    }
-}
 // the tick (Timeout, then a batch) is a sequence of FIFO session steps
 pub proof fn lemma_tick_is_session(d: Deps, n: int, who: int, fw: FW, p0: Peer, steps: Seq<BStep>)
     requires pre(fw, who, p0), bok(d, n, tmo(p0), steps),
@@ -208,7 +168,7 @@ pub proof fn lemma_fround_exists(d: Deps, n: int, fw: FW)
 // A block is either a timeout-driven FIFO round started from empty queues (isr), or ONE arbitrary non-Edit session step
 // (a FIFO delivery, a Gen, a Patch, a silent DropRecv, a one-sided Fresh, a Reconnect, a Timeout) in any order.
 pub open spec fn fblk_ok(d: Deps, n: int, fw: FW, isr: bool, rp: RP, st: SStep, fw2: FW) -> bool {
-    if isr { q_empty(fw) && fvalid(d, n, fw, rp) && fw2 == fr6(d, n, fw, rp) } else { snext(d, n, fw, st, fw2) && !(st is Edit) }
+    if isr { q_empty(fw) && fvalid(d, n, fw, rp) && fw2 == fr6(d, n, fw, rp) } else { snext(d, n, fw, st, fw2) && !(st is Edit) && !(st is Forget) }
 }
 pub open spec fn frun_ok(d: Deps, n: int, fws: spec_fn(nat) -> FW, isr: spec_fn(nat) -> bool, rps: spec_fn(nat) -> RP, sts: spec_fn(nat) -> SStep) -> bool {
     forall|k: nat| #![trigger rps(k)] fblk_ok(d, n, fws(k), isr(k), rps(k), sts(k), fws((k + 1) as nat))

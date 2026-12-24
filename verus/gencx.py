@@ -6,7 +6,7 @@ def sxs(s): return "sx(%s, %s)"%(str(0 in s).lower(),str(1 in s).lower())
 def opt(s): return "None" if s is None else "Some(%s)"%sxs(s)
 def peer(p):
     th="Some(seq![%s])"%", ".join("Have { last_sync: %s, bloom: %s }"%(sxs(h[0]),sxs(h[1])) for h in p['their_have'])
-    if not p['their_have']: th="Some(Seq::<Have>::empty())"
+    if not p['their_have']: th="None"
     return "Peer { doc: %s, queue: sx(false, false), shared_heads: %s, last_sent_heads: %s, their_heads: %s, their_have: %s, their_need: %s, sent_hashes: %s, in_flight: %s, have_responded: %s, needs_reset: false }"%(
         sxs(p['doc']),sxs(p['shared']),sxs(p['lsh']),opt(p['their_heads']),th,opt(p['their_need']),sxs(p['sent']),str(p['inflight']).lower(),str(p['hr']).lower())
 def msg(m):
@@ -86,6 +86,7 @@ for i,inf in enumerate(info):
         print("    assert(must_reset(p) == %s);"%str(inf[4][0]).lower())
         print("    reveal(whole);")
         print("    assert(send_set(cx_d(), 2, p) == %s);"%inf[4][1])
+        print("    lemma_unmark(%s);"%inf[2])
         print("    let r = gen(cx_d(), 2, p, %s, false);"%inf[2])
         print("    assert(r.0 == f2.peers[%d]);"%who)
         if inf[3]: print("    assert(r.1 == Some(%s));"%inf[3])

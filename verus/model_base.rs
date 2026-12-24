@@ -79,7 +79,14 @@ pub open spec fn report_in_sync(d: Deps, n: int, p: Peer) -> bool {
 // still queued. It does so if the peer said that it has nothing, or if more than a third of all changes is to be sent (so at
 // least one). `may_whole` is the part of this condition that the proofs need. The choice itself is left open: gen takes it if
 // `bloom` contains -1. No change has the number -1, so this mark means nothing else, and "for every bloom" covers both choices.
+// The mark is taken out of the filter that is sent (`unmark`): a real message does not contain it.
 pub open spec fn may_whole(d: Deps, n: int, p: Peer) -> bool { p.their_heads == Some(ISet::<int>::empty()) || send_set(d, n, p) != ISet::<int>::empty() }
+#[verifier::opaque]
+pub open spec fn unmark(bloom: ISet<int>) -> ISet<int> { if bloom.contains(-1) { bloom.remove(-1) } else { bloom } }
+proof fn lemma_unmark(bloom: ISet<int>)
+    ensures !unmark(bloom).contains(-1), forall|x: int| x != -1 ==> #[trigger] unmark(bloom).contains(x) == bloom.contains(x),
+        !bloom.contains(-1) ==> unmark(bloom) == bloom,
+{ reveal(unmark); }
 #[verifier::opaque]
 pub open spec fn whole(d: Deps, n: int, p: Peer, bloom: ISet<int>) -> bool { bloom.contains(-1) && may_whole(d, n, p) }
 // the changes marked as sent, and the changes in the message
@@ -94,12 +101,17 @@ proof fn lemma_sends(d: Deps, n: int, p: Peer, bloom: ISet<int>)
 }
 pub open spec fn sends(d: Deps, n: int, p: Peer, bloom: ISet<int>) -> ISet<int> { if whole(d, n, p, bloom) { p.doc } else { send_set(d, n, p) } }
 pub open spec fn carries(d: Deps, n: int, p: Peer, bloom: ISet<int>) -> ISet<int> { if whole(d, n, p, bloom) { p.doc.union(p.queue) } else { send_set(d, n, p) } }
+// Message::reset: no changes, no need, and ONE empty Have, as in the code
+#[verifier::opaque]
+pub open spec fn reset_msg(oh: ISet<int>) -> Msg {
+    Msg { heads: oh, need: ISet::empty(), have: seq![Have { last_sync: ISet::empty(), bloom: ISet::empty() }], changes: ISet::empty() }
+}
 pub open spec fn gen(d: Deps, n: int, p: Peer, bloom: ISet<int>, fake: bool) -> (Peer, Option<Msg>) {
     let oh = heads(d, p.doc);
     let need = missing(d, n, p.doc, p.queue, opt_set(p.their_heads));
-    let have = if need.subset_of(opt_set(p.their_heads)) { seq![Have { last_sync: p.shared_heads, bloom: bloom }] } else { Seq::empty() };
+    let have = if need.subset_of(opt_set(p.their_heads)) { seq![Have { last_sync: p.shared_heads, bloom: unmark(bloom) }] } else { Seq::empty() };
     if must_reset(p) {
-        (p, Some(Msg { heads: oh, need: ISet::empty(), have: Seq::empty(), changes: ISet::empty() }))
+        (p, Some(reset_msg(oh)))
     } else {
         let send = sends(d, n, p, bloom);
         if p.last_sent_heads == oh && p.have_responded
@@ -295,6 +307,7 @@ proof fn lemma_step(d: Deps, n: int, w: World, st: Step, w2: World)
                 if i == who {
                     if let Some(m) = r.1 {
                         assert(w2.net[i] == w.net[i].insert(m));
+                        reveal(reset_msg);
                         assert(m.heads == heads(d, p.doc) || m.heads == e || m.heads == heads(d, p.doc));
                         assert(heads(d, e) == e) by { assert(heads(d, e) =~= e); }
                     }
@@ -456,12 +469,13 @@ proof fn lemma_gen_props(d: Deps, n: int, p: Peer, bloom: ISet<int>, fake: bool)
         }),
 {
     lemma_sends(d, n, p, bloom);
+    reveal(reset_msg);
     let r = gen(d, n, p, bloom, fake);
     if r.1 is Some {
         let m = r.1.unwrap();
         assert(m.changes.subset_of(p.doc.union(p.queue)));
         assert forall|k: int| 0 <= k < m.have.len() implies #[trigger] m.have[k].last_sync.subset_of(p.shared_heads) by {
-            assert(m.have[k].last_sync == p.shared_heads);
+            if must_reset(p) { assert(m.have[k].last_sync == ISet::<int>::empty()); } else { assert(m.have[k].last_sync == p.shared_heads); }
         }
     }
 }
