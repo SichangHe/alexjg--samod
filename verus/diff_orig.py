@@ -17,15 +17,37 @@ def body(src, name, start=0):
         depth += (src[j] == "{") - (src[j] == "}"); j += 1
         if depth == 0: return src[i + 1:j - 1]
 def strip(b):
+    b = re.sub(r"//.*", "", b)  # comments first: nothing in them may hide code
     out = ""; i = 0
     while True:
-        j = b.find("proof {", i)
+        m = re.compile(r"(?m)^[ \t]*proof \{|(?<=[{};]) proof \{").search(b, i); j = m.end() - 7 if m else -1
         if j < 0: b = out + b[i:]; break
         out += b[i:j]; k = j + 7; depth = 1
         while depth: depth += (b[k] == "{") - (b[k] == "}"); k += 1
         i = k
     b = re.sub(r"\n\s*invariant .*?\n(?=\s*\{)", "\n", b, flags=re.S)
-    return re.sub(r"\n\s*(let ghost|assert\().*", "", b)
+    def close(b, k):  # b[k] is a bracket: the position after its partner
+        d = 0
+        while True:
+            d += (b[k] in "([{") - (b[k] in ")]}"); k += 1
+            if d == 0: return k
+    out = ""; i = 0
+    for m in re.finditer(r"\n[ \t]*(let ghost |assert\()", b):
+        if m.start() < i: continue
+        out += b[i:m.start()]
+        while m:
+            if m.group(1) == "assert(":
+                k = close(b, m.end() - 1)
+                by = re.compile(r"\s*by\s*(?=[({])").match(b, k)
+                if by: k = close(b, by.end())
+                if b[k:k + 1] == ";": k += 1
+            else:
+                k = m.end()
+                while b[k] != ";": k = close(b, k) if b[k] in "([{" else k + 1
+                k += 1
+            m = re.compile(r"[ \t]*(let ghost |assert\()").match(b, k)
+        i = k
+    return out + b[i:]
 def norm(b): return [l for l in (re.sub(r"\s+", " ", x).strip() for x in b.splitlines()) if l and not l.startswith("//")]
 out = []
 def cmp(path, orig_anchor, ver_anchor, fns):

@@ -39,7 +39,8 @@ pub open spec fn gen_conf(p0: M::Peer, p1: M::Peer, r: Option<M::Msg>) -> bool {
 }
 pub proof fn lemma_gen_join(a: Automerge, s0: State, s1: State, r: Option<Message>)
     requires a_wf(a), gen_post(a, s0, s1, r), out_acc(r),
-    ensures gen_conf(abs_peer(a, s0), abs_peer(a, s1), omsg(r)), match r { Some(m) => msg_acc(m, a), None => true },
+    ensures gen_conf(abs_peer(a, s0), abs_peer(a, s1), omsg(r)),
+        match r { Some(m) => msg_acc(m, a) && chunk_set(m.changes).subset_of(a_doc(a).union(a_queue(a))), None => true },
 {
     let d = gdeps(); let n = N(); let p = abs_peer(a, s0); let fake = fake_of(s0);
     let (bloom, send, pay) = choose|bloom: ISet<int>, send: ISet<int>, pay: ISet<int>| {
@@ -141,6 +142,7 @@ impl State {
         ensures final(self).read_only == read_only,
             old(self).read_only == read_only ==> *final(self) == *old(self),
             old(self).read_only && !read_only ==> is_fresh(*final(self), true),
+            !old(self).read_only && read_only ==> *final(self) == (State { read_only: true, in_flight: false, have_responded: false, ..*old(self) }),
     {
         if self.read_only == read_only {
             return;
@@ -192,7 +194,7 @@ pub struct Call { pub s0: State, pub s1: State, pub r: Option<Message> }
 pub open spec fn more(a: Automerge, r: Option<Message>) -> bool { match r { Some(m) => vset(m.heads@) != M::heads(gdeps(), a_doc(a)), None => false } }
 pub open spec fn corrected(s1: State, r: Option<Message>, s2: State) -> bool { patch_call(s1, s2) && match r { Some(m) => s2.last_sent_heads@ == m.heads@, None => false } }
 pub open spec fn call_at(a: Automerge, t: Seq<Call>, i: int) -> bool {
-    gen_call(a, t[i].s0, t[i].s1, t[i].r) && (i > 0 ==> more(a, t[i - 1].r) && corrected(t[i - 1].s1, t[i - 1].r, t[i].s0))
+    gen_call(a, t[i].s0, t[i].s1, t[i].r) && did_gen(a, t[i].s0, t[i].s1, t[i].r) && (i > 0 ==> more(a, t[i - 1].r) && corrected(t[i - 1].s1, t[i - 1].r, t[i].s0))
 }
 pub open spec fn results(t: Seq<Call>) -> Seq<Message> decreases t.len() {
     if t.len() == 0 { Seq::empty() } else { match t.last().r { Some(m) => results(t.drop_last()).push(m), None => results(t.drop_last()) } }
@@ -244,10 +246,13 @@ impl PDC {
     pub fn receive_sync_message(&mut self, doc: &mut Automerge, msg: Message) -> (r: Result<(), AutomergeError>)
         requires a_wf(*old(doc)), st_ok(old(self).sync_state, *old(doc)), msg_acc(msg, *old(doc)), a_fits(*old(doc), msg),
         ensures recv_post(*old(doc), old(self).sync_state, msg, *final(doc), final(self).sync_state, r),
-            !mismatch(r) ==> a_wf(*final(doc)) && st_ok(final(self).sync_state, *final(doc)),
+            did_recv(*old(doc), old(self).sync_state, msg, *final(doc), final(self).sync_state, r),
+            !mismatch(r), a_wf(*final(doc)) && st_ok(final(self).sync_state, *final(doc)),
+            // a message is refused only for one of the named reasons (conform.rs, may_refuse)
+            r is Err ==> may_refuse(*old(doc), chunk_set(msg.changes)),
     {
         let r = doc.receive_sync_message(&mut self.sync_state, msg);
-        proof { if !mismatch(r) { lemma_recv_join(*old(doc), old(self).sync_state, msg, *doc, self.sync_state, r); } }
+        proof { lemma_recv_join(*old(doc), old(self).sync_state, msg, *doc, self.sync_state, r); }
         r
     }
     // original: generate_sync_messages. CHANGE [S4]: messages without the time each took; `!=` on Vec -> !vec_eq; clone_from -> `= clone()`;
@@ -326,7 +331,7 @@ proof fn lemma_batch_one(a: Automerge, s0: State, s: State, ms0: Seq<Message>, r
     requires batch(a, s0, s, ms0, k), one_call(a, s, ms0, r, s1, ms), ensures batch(a, s0, s1, ms, k + 1),
 { assert(((k + 1) - 1) as nat == k); }
 pub open spec fn timeout_call(s0: State, s1: State) -> bool {
-    abs_state(s1) == M::tmo(abs_state(s0)) && s1.read_only == s0.read_only && s1.peer_read_only == s0.peer_read_only
+    abs_state(s1) == M::tmo(abs_state(s0)) && s1.their_capabilities == s0.their_capabilities && s1.read_only == s0.read_only && s1.peer_read_only == s0.peer_read_only
     && forall|a: Automerge| st_wf(s1, a) == st_wf(s0, a)
 }
 
@@ -361,6 +366,7 @@ pub open spec fn gen_step(c: Conf, who: int, s1: State, r: Option<Message>, c2: 
 pub open spec fn recv_step(c: Conf, who: int, a1: Automerge, s1: State, r: Result<(), AutomergeError>, c2: Conf) -> bool {
     c.q[1 - who].len() > 0 && a_fits(c.a[who], c.q[1 - who][0])
     && recv_post(c.a[who], c.s[who], c.q[1 - who][0], a1, s1, r) && !mismatch(r)
+    && (r is Err ==> may_refuse(c.a[who], chunk_set(c.q[1 - who][0].changes)))
     && c2 == (Conf { a: c.a.update(who, a1), s: c.s.update(who, s1), q: pop(c.q, 1 - who) })
 }
 pub open spec fn edit_step(c: Conf, who: int, a1: Automerge, ch: int, c2: Conf) -> bool {
@@ -722,6 +728,72 @@ pub proof fn theorem_code_samod_safety(c: Conf, k: nat)
     requires creach(c, k), M::report_in_sync(gdeps(), N(), abs_peer(c.a[0], c.s[0])), M::report_in_sync(gdeps(), N(), abs_peer(c.a[1], c.s[1])),
     ensures a_doc(c.a[0]) == a_doc(c.a[1]),
 { lemma_creach(c, k); S::theorem_samod_safety(gdeps(), N(), abs_fw(c), 2 * k); }
+
+// NOTHING IS INVENTED. Change x is somewhere: applied or waiting on a side, or in a message on its way.
+pub open spec fn held(a: Automerge, x: int) -> bool { a_doc(a).contains(x) || a_queue(a).contains(x) }
+pub open spec fn on_way(q: Seq<Message>, x: int) -> bool { exists|j: int| 0 <= j < q.len() && chunk_set((#[trigger] q[j]).changes).contains(x) }
+pub open spec fn present(c: Conf, x: int) -> bool { held(c.a[0], x) || held(c.a[1], x) || on_way(c.q[0], x) || on_way(c.q[1], x) }
+// the user of one side makes change x in this step
+pub open spec fn made_here(c: Conf, st: CStep, x: int, c2: Conf) -> bool { st is Edit && side(st->Edit_who) && exists|a1: Automerge| #[trigger] edit_step(c, st->Edit_who, a1, x, c2) }
+// a change that was nowhere before a step and is somewhere after it was made by the user in this step
+pub proof fn lemma_nothing_new(c: Conf, st: CStep, c2: Conf, x: int)
+    requires conf_ok(c), cstep(c, st, c2), present(c2, x), !present(c, x), ensures made_here(c, st, x, c2),
+{
+    assert(side_ok(c, 0) && side_ok(c, 1));
+    match st {
+        CStep::Gen { who } => {
+            let (s1, r) = choose|s1: State, r: Option<Message>| gen_step(c, who, s1, r, c2);
+            lemma_gen_join(c.a[who], c.s[who], s1, r);
+            assert(!on_way(c2.q[who], x)) by {
+                if on_way(c2.q[who], x) {
+                    let j = choose|j: int| 0 <= j < c2.q[who].len() && chunk_set((#[trigger] c2.q[who][j]).changes).contains(x);
+                    if j < c.q[who].len() { assert(c2.q[who][j] == c.q[who][j]); } else { assert(c2.q[who][j] == r->Some_0); }
+                    assert(false);
+                }
+            }
+            assert(c2.q[1 - who] == c.q[1 - who]);
+        }
+        CStep::Recv { who, ok } => {
+            let (a1, s1, r) = choose|a1: Automerge, s1: State, r: Result<(), AutomergeError>| (r is Ok) == ok && #[trigger] recv_step(c, who, a1, s1, r, c2);
+            let msg = c.q[1 - who][0];
+            assert(!chunk_set(msg.changes).contains(x)) by { if chunk_set(msg.changes).contains(x) { assert(on_way(c.q[1 - who], x)); } }
+            assert(c2.a[who] == a1); assert(c2.a[1 - who] == c.a[1 - who]);
+            assert(!held(a1, x)) by { if r is Ok { assert(abs_peer(a1, s1).queue == a_queue(a1)); } }
+            lemma_pop_way(c.q, 1 - who, x);
+        }
+        CStep::Drop { who } => { lemma_pop_way(c.q, 1 - who, x); }
+        CStep::Edit { who } => {
+            let (a1, ch) = choose|a1: Automerge, ch: int| #[trigger] edit_step(c, who, a1, ch, c2);
+            assert(ch == x);
+        }
+        CStep::Reconnect => { assert(!on_way(Seq::<Message>::empty(), x)); }
+        _ => { }
+    }
+}
+proof fn lemma_pop_way(q: Seq<Seq<Message>>, i: int, x: int)
+    requires q.len() == 2, i == 0 || i == 1, q[i].len() > 0, !on_way(q[0], x), !on_way(q[1], x), ensures !on_way(pop(q, i)[0], x), !on_way(pop(q, i)[1], x),
+{
+    let v = pop(q, i)[i];
+    if on_way(v, x) { let j = choose|j: int| 0 <= j < v.len() && chunk_set((#[trigger] v[j]).changes).contains(x); assert(v[j] == q[i][j + 1]); assert(false); }
+}
+// THEOREM. In any session (losses, failing reads, restarts and new connections included), every change that is somewhere after k steps was
+// there at the start or was made by a user in one of the steps.
+pub proof fn theorem_code_nothing_invented(cs: Seq<Conf>, sts: Seq<CStep>, k: nat, x: int)
+    requires k < cs.len(), k <= sts.len(), c_init(cs[0]), forall|i: int| 0 <= i < k ==> cstep(cs[i], #[trigger] sts[i], cs[i + 1]), present(cs[k as int], x),
+    ensures held(cs[0].a[0], x) || held(cs[0].a[1], x) || exists|i: int| 0 <= i < k && made_here(cs[i], #[trigger] sts[i], x, cs[i + 1]),
+    decreases k,
+{
+    if k > 0 {
+        let i = k - 1;
+        lemma_run_reach(cs, sts, i as nat); lemma_creach(cs[i], i as nat);
+        assert(cstep(cs[i], sts[i], cs[i + 1]));
+        if present(cs[i], x) { theorem_code_nothing_invented(cs, sts, i as nat, x); } else { lemma_nothing_new(cs[i], sts[i], cs[i + 1], x); }
+    }
+}
+proof fn lemma_run_reach(cs: Seq<Conf>, sts: Seq<CStep>, k: nat)
+    requires k < cs.len(), k <= sts.len(), c_init(cs[0]), forall|i: int| 0 <= i < k ==> cstep(cs[i], #[trigger] sts[i], cs[i + 1]), ensures creach(cs[k as int], k),
+    decreases k,
+{ if k > 0 { lemma_run_reach(cs, sts, (k - 1) as nat); assert(cstep(cs[k - 1], sts[k - 1], cs[k as int])); } }
 
 // ---- liveness: an endless run of the code
 pub struct CRun { pub c: spec_fn(nat) -> Conf, pub st: spec_fn(nat) -> CStep }
