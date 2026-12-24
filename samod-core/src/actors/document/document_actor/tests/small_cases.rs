@@ -50,16 +50,21 @@ impl DocumentActor {
         if !config.can_read() {
             return true; // the other side may not even know whether we have it
         }
+        let heads = self.doc.get_heads();
+        if p.sync_state.their_heads.as_ref() == Some(&heads) {
+            return true; // the other side has said that it has exactly our changes (or, like us, none)
+        }
         match &self.phase {
             Phase::Loading(_) => true,
             // - the holder is set not to speak first, and has heard nothing
-            // - the other side has said that it has exactly our changes
+            // - we take no changes, and the other side has all of ours
             Phase::Ready(_) => {
                 !config.announce && !p.has_requested && p.sync_state.their_heads.is_none()
-                    || p.sync_state.their_heads.as_ref() == Some(&self.doc.get_heads())
+                    || !config.can_write() && p.sync_state.shared_heads == heads
             }
-            // the other side said that it does not have the document, or has asked for it itself
-            Phase::Requesting(r) => r.other_lacks_it(c) || !config.can_request(),
+            // - the other side said that it does not have the document, or has asked for it itself
+            // - we are just getting it from somebody else
+            Phase::Requesting(r) => r.other_lacks_it(c) || !config.can_request() || r.others_send_it(c),
         }
     }
 }

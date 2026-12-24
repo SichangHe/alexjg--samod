@@ -77,6 +77,14 @@ impl PeerDocConnection {
         self.sync_state.on_timeout();
     }
 
+    /// After a timeout: a read-only sync state never repeats its first message by
+    /// itself. If the peer has not answered that message, it may be lost.
+    pub(super) fn repeat_unanswered_read_only(&mut self) {
+        if self.sync_state.read_only && self.sync_state.their_heads.is_none() {
+            self.sync_state.have_responded = false;
+        }
+    }
+
     pub(super) fn mark_requested(&mut self) {
         if !self.has_requested {
             self.has_requested = true;

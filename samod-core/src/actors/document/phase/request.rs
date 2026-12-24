@@ -196,6 +196,13 @@ impl Request {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn others_send_it(&self, conn_id: ConnectionId) -> bool {
+        self.peer_states.iter().any(|(c, p)| {
+            *c != conn_id && !p.policy_pending && matches!(p.state, PeerState::Syncing { .. })
+        })
+    }
+
     /// The peer has not told us in time whether it has the document: ask (again).
     /// Without this a lost first request is never repeated, and a peer which has
     /// the document but does not announce it stays silent too. A peer which has

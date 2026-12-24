@@ -311,6 +311,7 @@ impl PDC {
         messages
     }
     // original: document_actor.rs, input SyncTimeout, for one connection: on_sync_timeout, then step() calls generate_sync_messages
+    // (between them the original calls repeat_unanswered_read_only, which does nothing unless this side is read-only)
     pub fn timeout_tick(&mut self, doc: &Automerge) -> (messages: Vec<Message>)
         requires a_wf(*doc), gen_fits(*doc), st_ok(old(self).sync_state, *doc),
         ensures st_ok(final(self).sync_state, *doc),
