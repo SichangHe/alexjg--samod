@@ -4346,7 +4346,8 @@ proof fn lemma_first_same(ws: Seq<FW>, from: int) -> (i: int)
 // restarts of the sync state (`allowed`): the run starts after the last of these, in any state that the session can be in.
 //
 // Assumptions, for each of the two computers:
-//   `timer_keeps_firing`  its timer fires again and again. Nothing is said about how often, or about the other timer;
+//   `timer_keeps_firing`  its timer fires again and again, and it then makes a message at once if it has something to say (so
+//                         a side that is set to stay silent until it has heard something counts from then on). Nothing is said about how often, or about the other timer;
 //   `link_fair`           if its timer makes it send endlessly many messages, then endlessly many of THESE are received.
 //                         All other messages may be lost.
 // Theorem: the two documents become equal and stay equal. `theorem_assumptions_can_be_met` builds a run that meets the assumptions,
@@ -4683,7 +4684,7 @@ proof fn lemma_agree(d: Deps, n: int, r: Run, v: nat, m: nat) -> (k: nat)
     }
 }
 // THEOREM. The run starts in any state that a session can reach (`sreach`: after any edits, losses, restarts and reconnects). Both
-// timers keep firing, each at its own pace, and not all timer messages of a side are lost. Then from some step on the documents
+// timers keep firing, each at its own pace, and the timer messages of each side keep getting through (`link_fair`). Then from some step on the documents
 // are equal.
 pub proof fn theorem_samod_own_timers_live(d: Deps, n: int, r: Run, k0: nat)
     requires wf(d, n), sreach(d, n, (r.f)(0), k0), is_run(d, n, r),
@@ -4853,6 +4854,18 @@ pub proof fn theorem_assumptions_can_be_met(d: Deps, n: int, fw0: FW)
             assert forall|m: nat| #[trigger] gets_after(r, i, m) by { assert(sends_after(r, i, m + 3)); lemma_demo_gets(d, n, fw0, i, m); }
         }
     }
+}
+// a new connection between any two documents meets every hypothesis of theorem_samod_own_timers_live at once
+pub proof fn theorem_new_connection_meets_all(d: Deps, n: int, fw0: FW)
+    requires wf(d, n), s_init(fw0, d, n),
+    ensures ({ let r = demo(d, n, fw0);
+        &&& sreach(d, n, (r.f)(0), 0) && is_run(d, n, r)
+        &&& timer_keeps_firing(r, 0) && timer_keeps_firing(r, 1) && link_fair(r, 0) && link_fair(r, 1)
+        &&& exists|m: nat| agree_from(r, m) }),
+{
+    lemma_sinit(d, n, fw0);
+    theorem_assumptions_can_be_met(d, n, fw0);
+    theorem_samod_own_timers_live(d, n, demo(d, n, fw0), 0);
 }
 }
 }
