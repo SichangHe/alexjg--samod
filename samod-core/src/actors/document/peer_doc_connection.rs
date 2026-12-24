@@ -23,7 +23,7 @@ pub(crate) struct PeerDocConnection {
     dirty: bool,
     state: PeerDocState,
     pub(super) share_policy: SharePolicyState,
-    last_share_config: Option<ShareConfig>,
+    pub(super) last_share_config: Option<ShareConfig>,
     // Preserve message ordering while the asynchronous policy lookup is pending.
     pub(super) pending_sync_messages: Vec<(SyncMessage, UnixTimestamp)>,
 }

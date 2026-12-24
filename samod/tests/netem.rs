@@ -79,6 +79,8 @@ fn kind(b: &[u8]) -> Option<&'static str> {
         Some("sync")
     } else if has(b"\x64type\x67request") {
         Some("request")
+    } else if has(b"\x64type\x6fdoc-unavailable") {
+        Some("unavailable")
     } else {
         None
     }

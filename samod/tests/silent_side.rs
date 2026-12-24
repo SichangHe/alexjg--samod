@@ -1,6 +1,6 @@
 #![cfg(feature = "tokio")]
 //! B has the document but does not announce it, so B stays silent until A asks.
-//! What happens when A's first request is lost, with the sync timeout on?
+//! What happens when A's first request is lost, with the sync timeout on? And does a search end when nobody has the document?
 mod netem;
 use automerge::Automerge;
 use netem::*;
@@ -37,4 +37,34 @@ async fn lost_first_request_to_a_silent_side_is_repeated() {
         println!("announce={announce} first request lost={lose}: found={ok}, {} frames\n{}", log.len(), log[..log.len().min(6)].join("\n"));
         assert!(ok, "announce={announce} lost={lose}");
     }
+}
+
+/// Nobody has the document. (a) B's answer "I do not have it" is lost. (b) A has asked B, and then B's user asks as well.
+/// Returns whether each search ended.
+async fn nobody(timeout: Option<Duration>, lose_answer: bool) -> (bool, bool) {
+    let repo = || async move {
+        let r = Repo::build_tokio();
+        if let Some(t) = timeout { r.with_sync_timeout(t).load().await } else { r.load().await }
+    };
+    let (a, b) = (repo().await, repo().await);
+    // an ID that nobody has
+    let id = Repo::build_tokio().load().await.create(Automerge::new()).await.unwrap().document_id().clone();
+    let policy: Policy = Box::new(move |d, i| {
+        if lose_answer && d == Dir::BtoA && i == 0 { Action::Drop } else { Action::Deliver }
+    });
+    let (_dh, _ctl) = connect(&a, &b, policy).await;
+    let wait = Duration::from_secs(3);
+    let ends = async |r: &Repo| matches!(tokio::time::timeout(wait, r.find(id.clone())).await, Ok(Ok(None)));
+    let a_ends = ends(&a).await;
+    (a_ends, ends(&b).await)
+}
+
+#[tokio::test]
+async fn search_ends_when_nobody_has_the_document() {
+    let t = Some(Duration::from_millis(100));
+    let (lost, both, old) = tokio::join!(nobody(t, true), nobody(t, false), nobody(None, false));
+    println!("timeout, answer lost: {lost:?}; timeout: {both:?}; no timeout: {old:?}");
+    assert_eq!((lost, both), ((true, true), (true, true)));
+    // without the timeout B's search does not end, although nothing is lost
+    assert_eq!(old, (true, false));
 }

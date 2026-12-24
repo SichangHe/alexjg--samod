@@ -76,6 +76,13 @@ impl Hub {
         results
     }
 
+    #[cfg(test)]
+    pub(crate) fn search_phase(&self, doc: &crate::DocumentId) -> Option<crate::DocSearchPhase> {
+        self.state
+            .find_actor_for_document(doc)
+            .map(|a| a.search_phase.clone())
+    }
+
     /// Returns the storage ID for this samod instance.
     ///
     /// The storage ID is a UUID that identifies the storage layer this peer is

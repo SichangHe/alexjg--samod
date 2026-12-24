@@ -411,10 +411,8 @@ impl DocumentActor {
             ActorInput::SyncTimeout => {
                 for conn in self.peer_connections.values_mut() {
                     conn.on_sync_timeout();
-                    if let Phase::Requesting(request) = &mut self.phase
-                        && conn.can_request()
-                    {
-                        request.on_sync_timeout(conn.connection_id);
+                    if let Phase::Requesting(request) = &mut self.phase {
+                        request.on_sync_timeout(conn.connection_id, conn.can_request());
                     }
                 }
             }

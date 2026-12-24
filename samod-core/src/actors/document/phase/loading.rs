@@ -31,4 +31,9 @@ impl Loading {
     pub(crate) fn take_pending_sync_messages(&mut self) -> HashMap<ConnectionId, Vec<SyncMessage>> {
         std::mem::take(&mut self.pending_sync_messages)
     }
+
+    #[cfg(test)]
+    pub(crate) fn pending(&self, conn_id: ConnectionId) -> Option<&Vec<SyncMessage>> {
+        self.pending_sync_messages.get(&conn_id)
+    }
 }

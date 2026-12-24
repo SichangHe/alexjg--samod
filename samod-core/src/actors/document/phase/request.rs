@@ -19,6 +19,9 @@ pub(crate) struct Request {
 struct Peer {
     state: PeerState,
     policy_pending: bool,
+    // They asked again although we have told them, or they us, that the
+    // document is missing: our answer was probably lost, so repeat it.
+    repeat_unavailable: bool,
 }
 
 #[derive(Debug)]
@@ -76,6 +79,7 @@ impl Request {
                         Peer {
                             state: PeerState::Requesting(c.share_config().into()),
                             policy_pending: c.share_config().is_none(),
+                            repeat_unavailable: false,
                         },
                     )
                 })
@@ -90,6 +94,7 @@ impl Request {
             Peer {
                 state: PeerState::Requesting(conn.share_config().into()),
                 policy_pending: conn.share_config().is_none(),
+                repeat_unavailable: false,
             },
         );
     }
@@ -126,8 +131,13 @@ impl Request {
                 };
                 None
             }
-            (SyncMessage::Request { .. }, PeerState::RequestedFromUs { .. }) => None,
-            (SyncMessage::Request { .. }, PeerState::Unavailable) => None,
+            (
+                SyncMessage::Request { .. },
+                PeerState::RequestedFromUs { .. } | PeerState::Unavailable,
+            ) => {
+                peer.repeat_unavailable = true;
+                None
+            }
             (SyncMessage::Request { .. }, PeerState::Syncing { .. }) => {
                 // This is weird, they sent us a request whilst we're syncing with them. Maybe
                 // they restarted? Either way, mark them as unavailable
@@ -173,14 +183,41 @@ impl Request {
         }
     }
 
-    /// Our request got no answer in time: allow sending it again. Without this a
-    /// lost first request is never repeated, and a peer which has the document
-    /// but does not announce it stays silent too.
-    pub(crate) fn on_sync_timeout(&mut self, conn_id: ConnectionId) {
-        if let Some(peer) = self.peer_states.get_mut(&conn_id)
-            && matches!(peer.state, PeerState::Requesting(Requesting::Sent))
-        {
-            peer.state = PeerState::Requesting(Requesting::AwaitingSend);
+    #[cfg(test)]
+    pub(crate) fn peer(&self, conn_id: ConnectionId) -> impl std::fmt::Debug {
+        self.peer_states.get(&conn_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn other_lacks_it(&self, conn_id: ConnectionId) -> bool {
+        matches!(
+            self.peer_states[&conn_id].state,
+            PeerState::Unavailable | PeerState::RequestedFromUs { .. }
+        )
+    }
+
+    /// The peer has not told us in time whether it has the document: ask (again).
+    /// Without this a lost first request is never repeated, and a peer which has
+    /// the document but does not announce it stays silent too. A peer which has
+    /// asked us for the document counts as unavailable for the search, but only
+    /// its own answer ends the search for the user, so we ask it as well.
+    pub(crate) fn on_sync_timeout(&mut self, conn_id: ConnectionId, can_request: bool) {
+        let Some(peer) = self.peer_states.get_mut(&conn_id) else {
+            return;
+        };
+        match &mut peer.state {
+            PeerState::Requesting(Requesting::Sent)
+            | PeerState::RequestedFromUs {
+                unavailable_response_sent: true,
+                ..
+            } if can_request => {
+                peer.state = PeerState::Requesting(Requesting::AwaitingSend);
+            }
+            // We may not ask, so no answer will come: do not let the user wait.
+            PeerState::RequestedFromUs {
+                blocked_by_policy, ..
+            } if !can_request => *blocked_by_policy = true,
+            _ => {}
         }
     }
 
@@ -208,6 +245,18 @@ impl Request {
             tracing::warn!(conn_id=?conn.connection_id, "no peer state for connection ID");
             return Vec::new();
         };
+        if std::mem::take(&mut peer.repeat_unavailable)
+            && matches!(
+                peer.state,
+                PeerState::Unavailable
+                    | PeerState::RequestedFromUs {
+                        unavailable_response_sent: true,
+                        ..
+                    }
+            )
+        {
+            return vec![(SyncMessage::DocUnavailable, Duration::default())];
+        }
         match &mut peer.state {
             PeerState::Requesting(Requesting::BlockedByPolicy)
                 if conn.can_write() && conn.can_send() =>
