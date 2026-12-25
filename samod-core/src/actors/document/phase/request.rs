@@ -119,15 +119,20 @@ impl Request {
             return apply_sync_data(now, doc, conn, peer, data);
         }
         match (msg, &mut peer.state) {
-            (SyncMessage::Request { .. }, PeerState::Requesting { .. }) => {
+            // Answer every request, also one from a peer which has told us before
+            // that it does not have the document: it waits for our answer.
+            (
+                SyncMessage::Request { .. },
+                PeerState::Requesting { .. }
+                | PeerState::RequestedFromUs { .. }
+                | PeerState::Unavailable,
+            ) => {
                 peer.state = PeerState::RequestedFromUs {
                     unavailable_response_sent: false,
                     blocked_by_policy: !conn.can_write(),
                 };
                 None
             }
-            (SyncMessage::Request { .. }, PeerState::RequestedFromUs { .. }) => None,
-            (SyncMessage::Request { .. }, PeerState::Unavailable) => None,
             (SyncMessage::Request { .. }, PeerState::Syncing { .. }) => {
                 // This is weird, they sent us a request whilst we're syncing with them. Maybe
                 // they restarted? Either way, mark them as unavailable
@@ -309,10 +314,12 @@ impl Request {
                             blocked_by_policy: true,
                             ..
                         } => PeerRequestState::BlockedByPolicy,
-                        PeerState::Requesting(_) | PeerState::RequestedFromUs { .. } => {
-                            PeerRequestState::Requested
+                        PeerState::Requesting(_) => PeerRequestState::Requested,
+                        // A peer which has requested the document from us does not have it, so
+                        // we are not waiting for an answer from it.
+                        PeerState::RequestedFromUs { .. } | PeerState::Unavailable => {
+                            PeerRequestState::Unavailable
                         }
-                        PeerState::Unavailable => PeerRequestState::Unavailable,
                         PeerState::Syncing { .. } => PeerRequestState::Syncing,
                     }
                 };
